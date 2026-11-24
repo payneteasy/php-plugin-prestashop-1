@@ -273,8 +273,6 @@ namespace Payneteasy {
 			curl_setopt_array($Curl, [
 				CURLOPT_HEADER					=> 0,
 				CURLOPT_USERAGENT				=> self::USERAGENT,
-				CURLOPT_SSL_VERIFYHOST	=> 0,
-				CURLOPT_SSL_VERIFYPEER	=> 0,
 				CURLOPT_POST						=> 1,
 				CURLOPT_RETURNTRANSFER	=> 1,
 				CURLOPT_POSTFIELDS			=> http_build_query($data) ]);
