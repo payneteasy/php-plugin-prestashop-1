@@ -9,88 +9,237 @@ if (!defined('_PS_VERSION_'))
 	exit;
 
 include_once(_PS_MODULE_DIR_.'payneteasypayment'.DIRECTORY_SEPARATOR.'payneteasypayment.php');
+
+use Payneteasy\PneException;
+use Payneteasy\PneUnknownResultException;
+
 class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontController {
-	public function initContent(): void {
-		parent::initContent();
-
+	# the payment is started by the form of the checkout (POST), never by an address
+	public function postProcess(): void {
 		$Cart = $this->context->cart;
-		if (!$Cart->id)
-			Tools::redirect('index.php?controller=order&step=1');
 
-		$this->module->validateOrder($Cart->id, Payneteasypayment::Cfg()->STATE_WAITING_ID, $Cart->getOrderTotal(), $this->module->displayName, null, array(), $Cart->id_currency, false, $Cart->secure_key);
+		if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->module->active || !Validate::isLoadedObject($Cart) || !$Cart->id_customer
+				|| !$Cart->id_address_delivery || !Validate::isLoadedObject(new Customer((int)$Cart->id_customer)))
+			$this->go('index.php?controller=order&step=1');
 
-		$order_id = method_exists('Order', 'getIdByCartId') ? Order::getIdByCartId($Cart->id) : Order::getOrderByCartId($Cart->id);
+		$direct = !Payneteasypayment::Cfg()->IS_FORM;
+		$card = $direct ? $this->cardFromPost() : null;
 
-		$card = [
-			'cvv2' => Tools::getValue('cvv2'),
-			'expire_year' => Tools::getValue('expire_year'),
-			'expire_month' => sprintf('%02d', Tools::getValue('expire_month')),
-			'card_printed_name' => Tools::getValue('card_printed_name'),
-			'credit_card_number' => Tools::getValue('credit_card_number') ];
+		# an invalid card is not sent anywhere: the customer corrects it
+		if ($direct && null === $card)
+			$this->go($this->context->link->getPageLink('order', true, null, 'step=3'));
+
+		# The order of the cart is created (or found) under the lock of the cart; the payment itself runs under the
+		# lock of the order, the same lock the notification of the gateway and the return of the customer take.
+		# The two locks are never held together.
+		$lock = 'payneteasy_cart_'.(int)$Cart->id;
+
+		if (!Payneteasypayment::lock($lock, 90))
+			$this->go($this->errorLink('unknown'));
 
 		try
-			{ $sale = Payneteasypayment::Api()->sale($this->saleData($order_id, $Cart, $card)); }
-		catch (\Exception $E) {
-			(new Order($order_id))->setCurrentState(Configuration::get('PS_OS_ERROR'));
-			Tools::redirect($this->context->link->getModuleLink('payneteasypayment', 'error'));
-			die;
+			{ $order_id = $this->orderOfCart($Cart); }
+		finally
+			{ Payneteasypayment::unlock($lock); }
+
+		if ($order_id <= 0)
+			$this->go($this->errorLink('error'));
+
+		$lock = 'payneteasy_order_'.$order_id;
+
+		if (!Payneteasypayment::lock($lock, 90))
+			$this->go($this->errorLink('unknown'));
+
+		try {
+			$target = $this->pay($order_id, $Cart, $card);
+		}
+		finally {
+			unset($card);
+			Payneteasypayment::unlock($lock);
 		}
 
-		$db = \Db::getInstance();
-		$result = $db->insert('payneteasy_payments', [
-			'merchant_order_id' => $sale['merchant-order-id'],
-			'serial_number' => pSQL($sale['serial-number']),
-			'paynet_order_id' => $sale['paynet-order-id'] ]);
-
-		if (isset($sale) && in_array($sale['type'], ['error','validation-error']))
-			$this->redirectLink($this->context->link->getPageLink('order', null, null, 'step=3'));
-		else
-			isset($sale['redirect-url'])
-				? $this->redirectLink($sale['redirect-url'])
-				: $this->redirectLink($this->context->link->getModuleLink('payneteasypayment', 'confirmation', ['order_id' => $order_id, 'secure_key' => $Cart->secure_key], true));
-
-		if (!$Cart->id_customer || !$this->module->active)
-			Tools::redirect('index.php?controller=order&step=1');
+		$this->go($target);
 	}
 
-	private function saleData(int $order_id, Cart $Cart, array $card): array {
-		$Address = new Address($Cart->id_address_delivery);
+	# The order of the cart: the existing one or a new one waiting for payment; 0 when it can not be created
+	private function orderOfCart(Cart $Cart): int {
+		$order_id = Payneteasypayment::orderIdByCart((int)$Cart->id);
 
-		$_fn_Url = fn($type='confirmation') => $this->context->link->getModuleLink('payneteasypayment', $type, [ 'order_id' => $order_id, 'secure_key' => $Cart->secure_key ], true);
+		if (!$order_id) {
+			try
+				{ $this->module->validateOrder((int)$Cart->id, Payneteasypayment::Cfg()->STATE_WAITING_ID, (float)$Cart->getOrderTotal(), $this->module->displayName, null, [], (int)$Cart->id_currency, false, $Cart->secure_key); }
+			catch (\Throwable $e) {
+				error_log('Payneteasy: the order of the cart '.(int)$Cart->id.' was not created ('.get_class($e).')');
+				return 0;
+			}
+
+			$order_id = Payneteasypayment::orderIdByCart((int)$Cart->id);
+		}
+
+		return $order_id;
+	}
+
+	# Starts the payment under the lock of the order and returns the address the customer goes to
+	private function pay(int $order_id, Cart $Cart, ?array $card): string {
+		$Module = $this->module;
+		$direct = null !== $card;
+
+		$Order = new Order($order_id);
+
+		if (!Validate::isLoadedObject($Order) || (int)$Order->id_customer !== (int)$Cart->id_customer || $Order->module !== $Module->name)
+			return $this->errorLink('error');
+
+		# An earlier attempt of the order is paid, still in progress or has an unknown result: no second sale,
+		# the customer gets the page of the result of the order
+		if (Payneteasypayment::attemptIds($order_id) || Payneteasypayment::hasMarker($order_id)) {
+			[ $state ] = $Module->settle($Order, null);
+
+			if ($state !== 'declined' && $state !== 'none')
+				return $this->resultLink($Order);
+		}
+
+		# a declined order is paid again: it waits for the result of the new sale
+		if (in_array((int)$Order->getCurrentState(), [ (int)Configuration::get('PS_OS_ERROR') ], true))
+			$Order->setCurrentState((int)Payneteasypayment::Cfg()->STATE_WAITING_ID);
+
+		[ $marker, $requested, $data ] = [ 0, false, [] ];
+
+		try {
+			# The mark of a card sale is written before the request: if no answer comes back, the card may have been charged
+			if ($direct)
+				$marker = Payneteasypayment::addMarker($order_id);
+
+			$data = $this->saleData($Order, $Cart, $card ?? []);
+			$Api = Payneteasypayment::Api();
+			$requested = true;
+			$sale = $Api->sale($data);
+		}
+		catch (\Throwable $e) {
+			# A card sale whose request may have left and has no usable answer: the mark stays, the order waits
+			if ($marker && $requested && ($e instanceof PneUnknownResultException || !($e instanceof PneException))) {
+				error_log('Payneteasy: no usable answer to the card sale of order '.$order_id.' ('.get_class($e).' at '.basename($e->getFile()).':'.$e->getLine().($e instanceof \Error ? ': '.preg_replace('/[^A-Za-z0-9 $#(),:.\'_-]/', '', substr($e->getMessage(), 0, 200)) : '').')');
+				$Module->privateNote($Order, 'PaynetEasy: no answer from the gateway to the card sale. Check the payment in the PaynetEasy account before taking another one.');
+				return $this->errorLink('unknown');
+			}
+
+			# The request did not leave or was refused: nothing was sold
+			if ($marker)
+				Payneteasypayment::removeMarker($marker);
+
+			return $this->fail($Order, 'not_accepted');
+		}
+
+		$paynet_id = (string)($sale['paynet-order-id'] ?? '');
+
+		if (!preg_match('/^[1-9]\d{0,19}$/', $paynet_id)) {
+			# an answer without a gateway id: a clear refusal frees the order, any other answer of a card sale does not
+			if ($marker && !in_array($sale['type'] ?? '', [ 'error', 'validation-error' ], true)) {
+				error_log('Payneteasy: the answer to the card sale of order '.$order_id.' is not clear');
+				$Module->privateNote($Order, 'PaynetEasy: the answer to the card sale is not clear. Check the payment in the PaynetEasy account before taking another one.');
+				return $this->errorLink('unknown');
+			}
+
+			if ($marker)
+				Payneteasypayment::removeMarker($marker);
+
+			return $this->fail($Order, 'not_accepted');
+		}
+
+		try {
+			$stored = Payneteasypayment::saveAttempt($order_id, $paynet_id, (string)($sale['serial-number'] ?? ''), (string)$data['amount'], (string)$data['currency'], $marker);
+		}
+		catch (\Throwable $e)
+			{ $stored = false; }
+
+		unset($card);
+
+		if (!$stored) {
+			error_log('Payneteasy: the attempt of order '.$order_id.' was not stored');
+			$Module->privateNote($Order, 'PaynetEasy: the payment '.preg_replace('/\D/', '', $paynet_id).' was created, but it could not be stored in the shop. Check the payment in the PaynetEasy account.');
+
+			# A card sale keeps its mark: the gateway's notification brings the id to the order. A payment form
+			# that can not be tracked is not shown.
+			if (!$marker)
+				return $this->fail($Order, 'not_accepted');
+
+			return $this->errorLink('unknown');
+		}
+
+		$url = (string)($sale['redirect-url'] ?? '');
+
+		return strpos($url, 'https://') === 0 ? $url : $this->resultLink($Order);
+	}
+
+	# The order is failed and the customer is told so; the sale did not start
+	private function fail(Order $Order, string $code): string {
+		if (Payneteasypayment::isWaiting($Order))
+			$Order->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
+
+		return $this->errorLink($code);
+	}
+
+	private function errorLink(string $code): string
+		{ return $this->context->link->getModuleLink('payneteasypayment', 'error', [ 'code' => $code ], true); }
+
+	private function resultLink(Order $Order): string
+		{ return $this->context->link->getModuleLink('payneteasypayment', 'confirmation', [ 'order_id' => (int)$Order->id, 'secure_key' => (string)$Order->secure_key ], true); }
+
+	# The card from the posted form: only scalar values of the right shape, otherwise null
+	private function cardFromPost(): ?array {
+		$field = fn(string $k): string => is_scalar($v = $_POST[$k] ?? '') ? trim((string)$v) : '';
+
+		$card = [
+			'credit_card_number' => preg_replace('/\D+/', '', $field('credit_card_number')),
+			'card_printed_name' => $field('card_printed_name'),
+			'expire_month' => $field('expire_month'),
+			'expire_year' => $field('expire_year'),
+			'cvv2' => $field('cvv2') ];
+
+		if (!preg_match('/^\d{12,19}$/', $card['credit_card_number']) || !preg_match('/^(0?[1-9]|1[0-2])$/', $card['expire_month'])
+				|| !preg_match('/^(\d{2}|\d{4})$/', $card['expire_year']) || !preg_match('/^\d{3,4}$/', $card['cvv2'])
+				|| '' === $card['card_printed_name'] || strlen($card['card_printed_name']) > 64)
+			return null;
+
+		$card['expire_month'] = sprintf('%02d', (int)$card['expire_month']);
+
+		return $card;
+	}
+
+	private function saleData(Order $Order, Cart $Cart, array $card): array {
+		$Address = new Address($Cart->id_address_delivery);
+		$Customer = new Customer((int)$Cart->id_customer);
+
+		$_fn_Url = fn($type='confirmation', array $extra=[]) => $this->context->link->getModuleLink('payneteasypayment', $type, array_merge([ 'order_id' => (int)$Order->id, 'secure_key' => (string)$Cart->secure_key ], $extra), true);
 
 		$data = [
-			'client_orderid' => $order_id,
-			'order_desc' => $this->module->l('Order on ') . Configuration::get('PS_SHOP_NAME'),
-			'amount' => $Cart->getOrderTotal(),
-			'currency' => (new Currency($Cart->id_currency))->iso_code,
+			'client_orderid' => (string)$Order->id,
+			'order_desc' => $this->module->l('Order on ').Configuration::get('PS_SHOP_NAME'),
+			'amount' => number_format((float)$Order->getOrdersTotalPaid(), 2, '.', ''),
+			'currency' => (new Currency((int)$Order->id_currency))->iso_code,
 			'address1' => $Address->address1,
 			'city' => $Address->city,
 			'zip_code' => $Address->postcode ? $Address->postcode : '00000',
 			'country' => Country::getIsoById($Address->id_country),
-			'state' => $this->getStateIsoById($Address->id_state),
+			'state' => $this->getStateIsoById((int)$Address->id_state),
 			'phone' => $Address->phone_mobile ? $Address->phone_mobile : $Address->phone,
-			'email' => $this->context->customer->email,
-			'ipaddress' => $_SERVER['REMOTE_ADDR'],
-			'cvv2' => $card['cvv2'],
-			'credit_card_number' => $card['credit_card_number'],
-			'card_printed_name' => $card['card_printed_name'],
-			'expire_month' => $card['expire_month'],
-			'expire_year' => $card['expire_year'],
-			'first_name' => $this->context->customer->firstname,
-			'last_name' => $this->context->customer->lastname,
+			'email' => $Customer->email,
+			'ipaddress' => Tools::getRemoteAddr(),
+			'first_name' => $Customer->firstname,
+			'last_name' => $Customer->lastname,
 			'redirect_success_url' => $_fn_Url(),
-			'redirect_fail_url' => $_fn_Url('error'),
+			'redirect_fail_url' => $_fn_Url(),
 			'redirect_url' => $_fn_Url(),
-			'server_callback_url' => $_fn_Url() ];
+			'server_callback_url' => $_fn_Url('confirmation', [ 'callback' => 1 ]) ];
 
-		return $data;
+		return $card ? array_merge($data, array_intersect_key($card, array_flip([ 'cvv2', 'credit_card_number', 'card_printed_name', 'expire_month', 'expire_year' ]))) : $data;
 	}
 
-	private function redirectLink(string $where): void
-		{ method_exists('Tools', 'redirect') ? Tools::redirect($where) : Tools::redirectLink($where); }
+	/** @return never */
+	private function go(string $where): void {
+		Tools::redirect($where);
+		exit;
+	}
 
-	private function getStateIsoById(string $idState): string
-		{ return Db::getInstance()->getValue('SELECT `iso_code` FROM `'._DB_PREFIX_.'state` WHERE `id_state`='.(int)$idState); }
+	private function getStateIsoById(int $idState): string
+		{ return (string)Db::getInstance()->getValue('SELECT `iso_code` FROM `'._DB_PREFIX_.'state` WHERE `id_state`='.$idState); }
 }
-
-?>
