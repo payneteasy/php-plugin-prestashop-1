@@ -3,7 +3,7 @@
  * @copyright 2007-2026 Payneteasy
  * @license   Property of Payneteasy
  *}
-<form action="{$action}" id="payment-form" class="form-horizontal">
+<form action="{$action}" method="post" id="payment-form" class="form-horizontal">
   <input type="hidden" name="option" value="embedded">
   <p>{l s='Credit Card Payment' mod='payneteasypayment'}</p>
 

@@ -8,23 +8,25 @@
 declare(strict_types=1);
 
 namespace Payneteasy {
-	function trace(mixed $arg, string $prefix=''): void {
+	function trace($arg, string $prefix=''): void {
 		if (is_object($arg))
 			$arg = get_object_vars($arg);
 
+		# Log only technical fields: no card data, no customer data, no signature
+		static $logged = [ 'REQUEST', 'RESULT', 'amount', 'client_orderid', 'currency', 'error-code', 'error-message', 'merchant-order-id',
+			'orderid', 'paynet-order-id', 'serial-number', 'status', 'type' ];
+
 		ksort($arg);
 		foreach ($arg as $key => $value) {
-			if ($key == 'cvv2')
-				$value = str_repeat('*', strlen($value));
-			elseif ($key == 'credit_card_number')
-				$value = str_repeat('*', strlen($value)-4).substr($value, -4);
+			if (!in_array($key, $logged, true) || !is_scalar($value))
+				continue;
 
 			error_log("$prefix'$key' => '$value'");
 		}
 	}
 
 	class PneException extends \Exception {
-		public function __construct(string $message, mixed $a1=null, mixed $a2=null) {
+		public function __construct(string $message, $a1=null, $a2=null) {
 			parent::__construct($message, 0, null);
 
 			error_log($this->message.' in '.$this->file.':'.$this->line);
@@ -38,6 +40,9 @@ namespace Payneteasy {
 			}
 		}
 	}
+
+	# No usable answer to a request that may have reached the gateway (timeout, broken connection, server error): its result is not known
+	class PneUnknownResultException extends PneException {}
 
 	class PneConfigException extends \Exception {
 		public function __construct(string $message, bool $verbose) {
@@ -54,11 +59,11 @@ namespace Payneteasy {
 		private bool $changed = false;
 		private $on_save, $on_input_key, $on_uninstall, $cfg = [
 			# [ value, regexp, shown name, is_hidden  ]
-			'SANDBOX_URL' => [ '', '|^https?://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Sandbox URL' ],
+			'SANDBOX_URL' => [ '', '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Sandbox URL' ],
 			'SANDBOX_END_POINT' => [ '', '/^\d+$/', 'Sandbox End point Id' ],
 			'SANDBOX_LOGIN' => [ '', '/^[a-z][\\w-]*\\w$/i', 'Sandbox Login' ],
 			'SANDBOX_CONTROL_KEY' => [ '', '/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i', 'Sandbox Control key' ],
-			'LIVE_URL' => [ '', '|^https?://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Live URL' ],
+			'LIVE_URL' => [ '', '|^https://(?:\\w+(?:-\\w+)*\\.)+\\w+/$|', 'Live URL' ],
 			'LIVE_END_POINT' => [ '', '/^\d+$/', 'Live End point Id' ],
 			'LIVE_LOGIN' => [ '', '/^[a-z][\\w-]*\\w$/i', 'Live Login' ],
 			'LIVE_CONTROL_KEY' => [ '', '/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i', 'Live Control key' ],
@@ -202,7 +207,8 @@ namespace Payneteasy {
 				return true;
 
 			$Curl = curl_init($url = sprintf('https://api.github.com/repos/%s/releases/latest', $repo));
-			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => 1, CURLOPT_CONNECTTIMEOUT => 10 ]);
+			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 20,
+				CURLOPT_PROTOCOLS => CURLPROTO_HTTPS ]);
 
 			$response = curl_exec($Curl);
 
@@ -216,7 +222,8 @@ namespace Payneteasy {
 			elseif (empty($response))
 				throw new PneException('Version response is empty');
 
-			curl_close($Curl);
+			if (PHP_VERSION_ID < 80000)
+				curl_close($Curl);
 
 			if (!preg_match('/\bv?(?:\d+\.){1,2}\d+$/', ($tag = array_reverse(preg_split('/ +/', (json_decode($response, true)['name'])))[0]), $match))
 				throw new PneException("Version tag is malformed: '$tag'");
@@ -237,17 +244,22 @@ namespace Payneteasy {
 		public function sale(array $data): array
 			{ return $this->execute($this->is_form ? 'sale-form' : 'sale', $this->signed($data)); }
 
+		# The refund is signed with login, order ids, amount in minor units and currency
 		public function return(array $data): array
-			{ return $this->execute('return', $this->signed($data, null, true)); }
+			{ return $this->execute('return', $this->signed($data, "{$this->login}{$data['client_orderid']}{$data['orderid']}".self::cents($data['amount'])."{$data['currency']}{$this->control_key}")); }
+
+		# The amount in minor units as an integer: a float product like 19.99 * 100 may print as 1998.9999999999998
+		private static function cents($amount): int
+			{ return (int)round((float)$amount * 100); }
 
 		public function status(array $data): array
 			{ return $this->execute('status', $this->signed($data, "{$this->login}{$data['client_orderid']}{$data['orderid']}{$this->control_key}")); }
 
-		private function signed(array $data, string $str=null, bool $add_login=false): array {
+		private function signed(array $data, ?string $str=null, bool $add_login=false): array {
 			if (isset($str) || $add_login)
 				$data['login'] = $this->login;
 
-			$data['control'] = sha1($str ?? "{$this->end_point}{$data['client_orderid']}".($data['amount'] * 100)."{$data['email']}{$this->control_key}");
+			$data['control'] = sha1($str ?? "{$this->end_point}{$data['client_orderid']}".self::cents($data['amount'])."{$data['email']}{$this->control_key}");
 			return $data;
 		}
 
@@ -271,39 +283,57 @@ namespace Payneteasy {
 
 			$Curl = curl_init($this->gate.self::URL.$action.($this->is_multicurr ? '/group/' : '/').$this->end_point);
 			curl_setopt_array($Curl, [
-				CURLOPT_HEADER					=> 0,
+				CURLOPT_HEADER					=> false,
 				CURLOPT_USERAGENT				=> self::USERAGENT,
-				CURLOPT_POST						=> 1,
-				CURLOPT_RETURNTRANSFER	=> 1,
+				CURLOPT_SSL_VERIFYHOST	=> 2,
+				CURLOPT_SSL_VERIFYPEER	=> true,
+				CURLOPT_PROTOCOLS				=> CURLPROTO_HTTPS,
+				CURLOPT_CONNECTTIMEOUT	=> 10,
+				CURLOPT_TIMEOUT					=> 60,
+				CURLOPT_POST						=> true,
+				CURLOPT_RETURNTRANSFER	=> true,
 				CURLOPT_POSTFIELDS			=> http_build_query($data) ]);
 
-			if (self::is_debug_mode())
-				curl_setopt($Curl, CURLOPT_CONNECTTIMEOUT, 10);
-
 			$response = curl_exec($Curl);
+			$http = (int)curl_getinfo($Curl, CURLINFO_HTTP_CODE);
+
+			# Only https is allowed: nothing leaves before the TLS handshake is finished, so the request
+			# may have reached the gateway only after it. The gateway's own refusals and permanent redirects
+			# mean that the request was not accepted.
+			$sent = curl_getinfo($Curl, CURLINFO_APPCONNECT_TIME) > 0;
 
 			if ($err = curl_error($Curl))
 				$errmsg = "Card processing error, CURL error: '$err'";
-			elseif (($err = curl_getinfo($Curl, CURLINFO_HTTP_CODE)) != 200)
-				$errmsg = "Card processing error, HTTP code: '$err'";
+			elseif ($http != 200) {
+				$errmsg = "Card processing error, HTTP code: '$http'";
 
-			curl_close($Curl);
+				if (in_array($http, [ 301, 307, 308, 401, 403, 404, 405, 411, 413, 414, 429 ], true))
+					$sent = false;
+			}
 
-			if (!empty($errmsg))
+			# curl_close() does nothing since PHP 8.0 and is deprecated since 8.5
+			if (PHP_VERSION_ID < 80000)
+				curl_close($Curl);
+
+			# timeout, empty reply, broken connection or an error answer of a request that may have been
+			# processed: the result is not known
+			if ((!empty($errmsg) || empty($response)) && $sent)
+				throw new PneUnknownResultException($errmsg ?? 'Card processing response is empty', $data);
+			elseif (!empty($errmsg))
 				throw new PneException($errmsg, $data);
 			elseif (empty($response))
 				throw new PneException('Card processing response is empty', $data);
 
 			parse_str($response, $result);
-			array_walk($result, fn(&$v) => $v = rtrim($v));
+			array_walk($result, fn(&$v) => $v = is_string($v) ? rtrim($v) : $v);
 
 			if ($this->debug_flags & self::DEBUG_TRACE_REQUESTS) {
 				trace([ 'RESULT' => $action ], ' -- ');
 				trace($result, ' <- ');
 			}
 
-			if ($result['type'] == 'validation-error')
-				throw new PneException("Card processing returned error: '{$result['error-message']}'", $data, $result);
+			if (($result['type'] ?? '') === 'validation-error')
+				throw new PneException('Card processing returned error: '.(is_string($result['error-message'] ?? null) ? $result['error-message'] : ''), $data, $result);
 
 			return $result;
 		}

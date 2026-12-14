@@ -21,7 +21,8 @@
                 {block name='page_content'}
                     <div class="payment_error_payneteasypayment">
                         <h1 class="text-xs-center">{l s='Payment error.' mod='payneteasypayment'}</h1>
-                        <h2 class="text-xs-center">{l s='Your order will be canceled.' mod='payneteasypayment'}</h2>
+                        <h2 class="text-xs-center">{$pne_text|escape:'html':'UTF-8'}</h2>
+                        {if $pne_cancelled}<p class="text-xs-center">{l s='Your order will be canceled.' mod='payneteasypayment'}</p>{/if}
                     </div>
                 {/block}
             </section>
