@@ -25,7 +25,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.2';
+		$this->version = '1.5.3';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -161,7 +161,7 @@ class Payneteasypayment extends PaymentModule {
 	# Stores an attempt. $marker: the mark written before this sale; $adopt: the id comes from a signed gateway
 	# notification and takes the newest mark of the order, if there is one.
 	public static function saveAttempt(int $order_id, string $paynet_id, string $serial, string $amount, string $currency, int $marker = 0, bool $adopt = false): bool {
-		if (!preg_match('/^[1-9]\d{0,18}$/', $paynet_id) || !self::ensureSchema())
+		if (!preg_match('/^[1-9]\d{0,19}$/', $paynet_id) || !self::ensureSchema())
 			return false;
 
 		$Db = Db::getInstance();
@@ -242,6 +242,11 @@ class Payneteasypayment extends PaymentModule {
 	# Returns [ state, $status (the answer deciding), $html (the 3-D Secure page of the gateway), $failed ]
 	# state: paid | mismatch | declined | processing | unknown | none
 	public function settle(Order $Order, ?string $notifiedId): array {
+		# a card sale without an answer: the gateway is asked for it by the order number first; a signed notification
+		# names its sale itself and is checked by its id below
+		if ($notifiedId === null && self::hasMarker((int)$Order->id))
+			$this->resolveMarker($Order);
+
 		$ids = self::attemptIds((int)$Order->id);
 		$adoptable = $notifiedId !== null && preg_match('/^[1-9]\d{0,19}$/', $notifiedId) && !in_array($notifiedId, $ids, true);
 
@@ -299,6 +304,79 @@ class Payneteasypayment extends PaymentModule {
 			return [ 'processing', null, $html, $failed ];
 
 		return $declined ? [ 'declined', $declined, null, false ] : [ 'none', null, null, false ];
+	}
+
+	# A card sale of the order without an answer (a mark without a gateway id): the gateway is asked for the sale by the
+	# order number. A sale of this order and its amount that the order does not know yet gets the mark. When the gateway
+	# has no other sale of the order and the mark is at least 30 minutes old, the marks are removed and the order may be
+	# paid again. Any other answer (several sales with this number, no answer) leaves the mark.
+	private function resolveMarker(Order $Order): void {
+		$Db = Db::getInstance();
+		$t = self::attemptsTable();
+		$mark = $Db->getRow("SELECT `id`, `created` FROM `$t` WHERE `merchant_order_id`=".(int)$Order->id.' AND `paynet_order_id`=0 ORDER BY `id` DESC');
+
+		if (!$mark)
+			return;
+
+		# A mark of an earlier version without its time gets the time now: it starts the 30 minutes, but it is not the
+		# time of the lost request, so no sale is attached to such a mark
+		$legacy = (int)$mark['created'] <= 0;
+
+		if ($legacy) {
+			$Db->execute("UPDATE `$t` SET `created`=".time().' WHERE `id`='.(int)$mark['id']);
+			$mark['created'] = time();
+		}
+
+		try
+			{ $status = self::Api()->statusByOrder((string)$Order->id); }
+		catch (\Throwable $e) {
+			error_log('Payneteasy: the sale of order '.(int)$Order->id.' was not looked up ('.get_class($e).')');
+			return;
+		}
+
+		if (($status['merchant-order-id'] ?? '') !== (string)$Order->id)
+			return;
+
+		$id = (string)($status['paynet-order-id'] ?? '');
+		$known = in_array($id, self::attemptIds((int)$Order->id), true);
+
+		if (preg_match('/^[1-9]\d{0,19}$/', $id) && !$known) {
+			# only the sale itself, of a mark with its own time
+			if ($legacy || strtolower(trim((string)($status['transaction-type'] ?? ''))) !== 'sale') {
+				error_log('Payneteasy: the sale '.$id.' found by the number of order '.(int)$Order->id.' is not attached: '.($legacy ? 'the mark has no time' : 'not a sale'));
+				return;
+			}
+
+			# The same order number may belong to another shop on the endpoint or to an old database: only a sale of the
+			# amount and currency of this order, created around the time of its mark, is taken
+			$created = strtotime((string)($status['transaction-date'] ?? ''));
+
+			if (!self::isPaidInFull($Order, $status) || !$created || $created < (int)$mark['created'] - 600 || $created > (int)$mark['created'] + 3600) {
+				$this->privateNote($Order, 'PaynetEasy: the payment '.$id.' with the number of this order was found in the gateway, but its amount, currency or time does not match the request of this order. It was not attached: check the payments in the PaynetEasy account.');
+				return;
+			}
+
+			if (self::saveAttempt((int)$Order->id, $id, (string)($status['serial-number'] ?? ''), (string)($status['amount'] ?? ''), (string)($status['currency'] ?? ''), (int)$mark['id']))
+				$this->privateNote($Order, 'PaynetEasy: the card payment '.$id.' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+
+			return;
+		}
+
+		# the only sale of this number is an attempt the order knows: the request without an answer made no sale
+		$error = trim((string)($status['error-message'] ?? ''));
+		# (several sales with this number are answered without an id)
+		$none = $known || (($status['status'] ?? '') === 'error' && $error === 'ORDER_NOT_FOUND');
+
+		if (!$none) {
+			error_log('Payneteasy: the sale of order '.(int)$Order->id.' was not found by its number: '.preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr(($status['status'] ?? '').' '.($status['error-message'] ?? ''), 0, 120)));
+			return;
+		}
+
+		if (time() - (int)$mark['created'] < 1800)
+			return;
+
+		$Db->execute("DELETE FROM `$t` WHERE `merchant_order_id`=".(int)$Order->id.' AND `paynet_order_id`=0');
+		$this->privateNote($Order, 'PaynetEasy: the card payment request of this order got no answer, and 30 minutes later the gateway has no payment of it. The order can be paid again.');
 	}
 
 	public function install() {
