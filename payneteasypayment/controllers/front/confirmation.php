@@ -14,6 +14,21 @@ include_once(_PS_MODULE_DIR_.'payneteasypayment'.DIRECTORY_SEPARATOR.'payneteasy
 # from the request: the status always comes from the answer of the gateway to a signed status request.
 class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontController {
 	public function initContent() {
+		# Any error of the shop (the database, a module on the change of the order status): the gateway is answered
+		# with an error and repeats the notification, the customer is told that the result is not known yet
+		try
+			{ $this->respond(); }
+		catch (\Throwable $e) {
+			error_log('Payneteasy: the response to the gateway or the customer failed ('.get_class($e).' at '.basename($e->getFile()).':'.$e->getLine().')');
+
+			if ((string)$this->scalar('callback') === '1')
+				$this->answer('error', 503);
+
+			Tools::redirect($this->context->link->getModuleLink('payneteasypayment', 'error', [ 'code' => 'unknown' ], true));
+		}
+	}
+
+	private function respond(): void {
 		parent::initContent();
 
 		$isCallback = (string)$this->scalar('callback') === '1';
