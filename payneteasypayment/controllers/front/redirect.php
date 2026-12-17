@@ -14,8 +14,24 @@ use Payneteasy\PneException;
 use Payneteasy\PneUnknownResultException;
 
 class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontController {
-	# the payment is started by the form of the checkout (POST), never by an address
+	# TRUE while an attempt of the order may be paid: until it is known that no earlier attempt is paid, and
+	# from the card sale request until it is known that it was not made. A payment form the customer has not
+	# got yet is not a payment.
+	private bool $maybeSold = true;
+
 	public function postProcess(): void {
+		# Any error of the shop (the database, a module on the change of the order status): the customer gets a text,
+		# the result is not known when the sale may have left
+		try
+			{ $this->start(); }
+		catch (\Throwable $e) {
+			error_log('Payneteasy: the start of the payment failed ('.get_class($e).' at '.basename($e->getFile()).':'.$e->getLine().')');
+			$this->go($this->errorLink($this->maybeSold ? 'unknown' : 'error'));
+		}
+	}
+
+	# the payment is started by the form of the checkout (POST), never by an address
+	private function start(): void {
 		$Cart = $this->context->cart;
 
 		if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->module->active || !Validate::isLoadedObject($Cart) || !$Cart->id_customer
@@ -98,6 +114,9 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 				return $this->resultLink($Order);
 		}
 
+		# no earlier attempt is paid: nothing is sold until the new sale request
+		$this->maybeSold = false;
+
 		# a declined order is paid again: it waits for the result of the new sale
 		if (in_array((int)$Order->getCurrentState(), [ (int)Configuration::get('PS_OS_ERROR') ], true))
 			$Order->setCurrentState((int)Payneteasypayment::Cfg()->STATE_WAITING_ID);
@@ -112,6 +131,7 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 			$data = $this->saleData($Order, $Cart, $card ?? []);
 			$Api = Payneteasypayment::Api();
 			$requested = true;
+			$this->maybeSold = $direct;
 			$sale = $Api->sale($data);
 		}
 		catch (\Throwable $e) {
@@ -123,6 +143,8 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 			}
 
 			# The request did not leave or was refused: nothing was sold
+			$this->maybeSold = false;
+
 			if ($marker)
 				Payneteasypayment::removeMarker($marker);
 
@@ -138,6 +160,8 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 				$Module->privateNote($Order, 'PaynetEasy: the answer to the card sale is not clear. Check the payment in the PaynetEasy account before taking another one.');
 				return $this->errorLink('unknown');
 			}
+
+			$this->maybeSold = false;
 
 			if ($marker)
 				Payneteasypayment::removeMarker($marker);
