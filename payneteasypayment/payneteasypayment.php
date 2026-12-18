@@ -25,7 +25,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.3';
+		$this->version = '1.5.4';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -318,14 +318,18 @@ class Payneteasypayment extends PaymentModule {
 		if (!$mark)
 			return;
 
-		# A mark of an earlier version without its time gets the time now: it starts the 30 minutes, but it is not the
-		# time of the lost request, so no sale is attached to such a mark
-		$legacy = (int)$mark['created'] <= 0;
+		# A mark of an earlier version has no time (0). At its first lookup it gets the time of that lookup, stored minus
+		# 10^9 seconds so that it stays known as an old mark: the time of its lost request is not known, so no sale is
+		# attached to it, and the 30 minutes run from the first lookup. A real time is always above 10^9 (2001).
+		$since = (int)$mark['created'];
+		$legacy = $since < 1000000000;
 
-		if ($legacy) {
-			$Db->execute("UPDATE `$t` SET `created`=".time().' WHERE `id`='.(int)$mark['id']);
-			$mark['created'] = time();
+		if ($since <= 0) {
+			$since = time();
+			$Db->execute("UPDATE `$t` SET `created`=".($since - 1000000000).' WHERE `id`='.(int)$mark['id']);
 		}
+		elseif ($legacy)
+			$since += 1000000000;
 
 		try
 			{ $status = self::Api()->statusByOrder((string)$Order->id); }
@@ -351,7 +355,7 @@ class Payneteasypayment extends PaymentModule {
 			# amount and currency of this order, created around the time of its mark, is taken
 			$created = strtotime((string)($status['transaction-date'] ?? ''));
 
-			if (!self::isPaidInFull($Order, $status) || !$created || $created < (int)$mark['created'] - 600 || $created > (int)$mark['created'] + 3600) {
+			if (!self::isPaidInFull($Order, $status) || !$created || $created < $since - 600 || $created > $since + 3600) {
 				$this->privateNote($Order, 'PaynetEasy: the payment '.$id.' with the number of this order was found in the gateway, but its amount, currency or time does not match the request of this order. It was not attached: check the payments in the PaynetEasy account.');
 				return;
 			}
@@ -372,7 +376,7 @@ class Payneteasypayment extends PaymentModule {
 			return;
 		}
 
-		if (time() - (int)$mark['created'] < 1800)
+		if (time() - $since < 1800)
 			return;
 
 		$Db->execute("DELETE FROM `$t` WHERE `merchant_order_id`=".(int)$Order->id.' AND `paynet_order_id`=0');
