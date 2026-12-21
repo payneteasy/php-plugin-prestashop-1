@@ -105,6 +105,17 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 		if (!Validate::isLoadedObject($Order) || (int)$Order->id_customer !== (int)$Cart->id_customer || $Order->module !== $Module->name)
 			return $this->errorLink('error');
 
+		# Only an order that waits for payment (also an order of goods out of stock, or one failed by an attempt) is
+		# paid, never with a new sale otherwise: an order in a paid state now (also by the shop) gets the confirmation
+		# page of the shop, any other (cancelled, refunded) the text that the shop checks it
+		if (!Payneteasypayment::isWaiting($Order) && (int)$Order->getCurrentState() !== (int)Configuration::get('PS_OS_OUTOFSTOCK_UNPAID')) {
+			$State = $Order->getCurrentOrderState();
+
+			return Validate::isLoadedObject($State) && $State->paid
+				? $this->context->link->getPageLink('order-confirmation', true, null, [ 'id_cart' => (int)$Cart->id, 'id_module' => (int)$Module->id, 'id_order' => (int)$Order->id, 'key' => (string)$Cart->secure_key ])
+				: $this->errorLink('check');
+		}
+
 		# An earlier attempt of the order is paid, still in progress or has an unknown result: no second sale,
 		# the customer gets the page of the result of the order
 		if (Payneteasypayment::attemptIds($order_id) || Payneteasypayment::hasMarker($order_id)) {

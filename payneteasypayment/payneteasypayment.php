@@ -25,7 +25,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.4';
+		$this->version = '1.5.5';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -240,7 +240,7 @@ class Payneteasypayment extends PaymentModule {
 
 	# What the gateway says about the attempts of the order, newest first.
 	# Returns [ state, $status (the answer deciding), $html (the 3-D Secure page of the gateway), $failed ]
-	# state: paid | mismatch | declined | processing | unknown | none
+	# state: paid | mismatch | reversed | declined | processing | unknown | none
 	public function settle(Order $Order, ?string $notifiedId): array {
 		# a card sale without an answer: the gateway is asked for it by the order number first; a signed notification
 		# names its sale itself and is checked by its id below
@@ -250,7 +250,7 @@ class Payneteasypayment extends PaymentModule {
 		$ids = self::attemptIds((int)$Order->id);
 		$adoptable = $notifiedId !== null && preg_match('/^[1-9]\d{0,19}$/', $notifiedId) && !in_array($notifiedId, $ids, true);
 
-		[ $approved, $mismatch, $declined, $processing, $html, $failed, $unusable ] = [ null, null, null, false, null, false, false ];
+		[ $approved, $mismatch, $declined, $processing, $html, $failed, $unusable, $reversed ] = [ null, null, null, false, null, false, false, null ];
 
 		foreach (array_merge($ids, $adoptable ? [ $notifiedId ] : []) as $i => $id) {
 			try
@@ -283,6 +283,10 @@ class Payneteasypayment extends PaymentModule {
 
 				$mismatch ??= $status;
 			}
+			# The money of this sale was returned at the gateway (a refund or a chargeback): it is not a payment, and it
+			# is not a decline either: no new sale is made until the shop has checked it
+			elseif ($state === 'approved' && in_array(strtolower(trim((string)($status['transaction-type'] ?? ''))), [ 'reversal', 'chargeback' ], true))
+				$reversed ??= $status;
 			elseif (in_array($state, [ 'declined', 'filtered', 'error' ], true))
 				$declined ??= $status;
 			elseif ($state !== 'approved') {
@@ -302,6 +306,9 @@ class Payneteasypayment extends PaymentModule {
 
 		if ($processing || $failed || $unusable)
 			return [ 'processing', null, $html, $failed ];
+
+		if ($reversed)
+			return [ 'reversed', $reversed, null, false ];
 
 		return $declined ? [ 'declined', $declined, null, false ] : [ 'none', null, null, false ];
 	}
