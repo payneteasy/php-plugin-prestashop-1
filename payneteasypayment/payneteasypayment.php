@@ -25,7 +25,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.5';
+		$this->version = '1.5.6';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -200,6 +200,20 @@ class Payneteasypayment extends PaymentModule {
 		return $texts[$code] ?? $texts['error'];
 	}
 
+	# The private note of a result that needs the merchant: a payment whose money was returned, or one approved for
+	# another amount. Each note is written once per order.
+	public function noteSettled(Order $Order, string $state, $status): void {
+		$id = preg_replace('/\D/', '', is_array($status) || $status instanceof ArrayAccess ? (string)($status['paynet-order-id'] ?? '') : '');
+
+		if ('reversed' === $state)
+			$this->privateNote($Order, 'PaynetEasy: all or part of the money of the payment '.$id
+				.' was returned at the gateway (refund or chargeback). Check the payment in the PaynetEasy account and the status of the order.');
+		elseif ('mismatch' === $state)
+			$this->privateNote($Order, 'PaynetEasy: the payment '.$id
+				.' was approved for '.preg_replace('/[^0-9.]/', '', (string)($status['amount'] ?? '')).' '.preg_replace('/[^A-Za-z]/', '', (string)($status['currency'] ?? ''))
+				.', which is not the total of the order. The order was not marked as paid, check the payment.');
+	}
+
 	# A private note of the order, seen by the merchant only: the note column is changed by SQL, the (possibly
 	# out of date) order object is not saved; the same text is written once
 	public function privateNote(Order $Order, string $text): void {
@@ -213,6 +227,10 @@ class Payneteasypayment extends PaymentModule {
 
 				return;
 			}
+
+			# the same note is not written twice
+			if (Db::getInstance()->getValue('SELECT 1 FROM `'._DB_PREFIX_.'message` WHERE `id_order`='.(int)$Order->id." AND `private`=1 AND `message`='".pSQL($text)."'"))
+				return;
 
 			$Message = new Message();
 			[ $Message->message, $Message->id_order, $Message->id_cart, $Message->id_customer, $Message->private ] = [ $text, (int)$Order->id, (int)$Order->id_cart, (int)$Order->id_customer, 1 ];
