@@ -65,13 +65,8 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 				$Order->setCurrentState((int)Configuration::get('PS_OS_PAYMENT'));
 			elseif ('declined' === $state && (int)$Order->getCurrentState() === (int)Payneteasypayment::Cfg()->STATE_WAITING_ID)
 				$Order->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
-			elseif ('reversed' === $state)
-				$this->module->privateNote($Order, 'PaynetEasy: all or part of the money of the payment '.preg_replace('/\D/', '', (string)($status['paynet-order-id'] ?? ''))
-					.' was returned at the gateway (refund or chargeback). Check the payment in the PaynetEasy account and the status of the order.');
-			elseif ('mismatch' === $state)
-				$this->module->privateNote($Order, 'PaynetEasy: the payment '.preg_replace('/\D/', '', (string)($status['paynet-order-id'] ?? ''))
-					.' was approved for '.preg_replace('/[^0-9.]/', '', (string)($status['amount'] ?? '')).' '.preg_replace('/[^A-Za-z]/', '', (string)($status['currency'] ?? ''))
-					.', which is not the total of the order. The order was not marked as paid, check the payment.');
+			else
+				$this->module->noteSettled($Order, $state, $status);
 		}
 		finally
 			{ Payneteasypayment::unlock($lock); }

@@ -119,7 +119,10 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 		# An earlier attempt of the order is paid, still in progress or has an unknown result: no second sale,
 		# the customer gets the page of the result of the order
 		if (Payneteasypayment::attemptIds($order_id) || Payneteasypayment::hasMarker($order_id)) {
-			[ $state ] = $Module->settle($Order, null);
+			[ $state, $status ] = $Module->settle($Order, null);
+
+			# a returned payment or another amount is noted for the merchant at once: the customer may not open the next page
+			$Module->noteSettled($Order, $state, $status);
 
 			if ($state !== 'declined' && $state !== 'none')
 				return $this->resultLink($Order);
