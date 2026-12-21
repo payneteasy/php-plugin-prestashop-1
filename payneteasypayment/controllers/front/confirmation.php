@@ -65,6 +65,9 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 				$Order->setCurrentState((int)Configuration::get('PS_OS_PAYMENT'));
 			elseif ('declined' === $state && (int)$Order->getCurrentState() === (int)Payneteasypayment::Cfg()->STATE_WAITING_ID)
 				$Order->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
+			elseif ('reversed' === $state)
+				$this->module->privateNote($Order, 'PaynetEasy: all or part of the money of the payment '.preg_replace('/\D/', '', (string)($status['paynet-order-id'] ?? ''))
+					.' was returned at the gateway (refund or chargeback). Check the payment in the PaynetEasy account and the status of the order.');
 			elseif ('mismatch' === $state)
 				$this->module->privateNote($Order, 'PaynetEasy: the payment '.preg_replace('/\D/', '', (string)($status['paynet-order-id'] ?? ''))
 					.' was approved for '.preg_replace('/[^0-9.]/', '', (string)($status['amount'] ?? '')).' '.preg_replace('/[^A-Za-z]/', '', (string)($status['currency'] ?? ''))
@@ -77,7 +80,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 			# The gateway repeats the notification when it is answered with an error: a failed status request, or a final
 			# result the gateway announces that its status does not show yet
 			$final = in_array($this->scalar('status'), [ 'approved', 'declined', 'filtered', 'error' ], true) && $this->isSignedCallback((int)$Order->id);
-			$retry = !in_array($state, [ 'paid', 'declined', 'mismatch' ], true) && ($failed || ($final && in_array($state, [ 'processing', 'unknown' ], true)));
+			$retry = !in_array($state, [ 'paid', 'declined', 'mismatch', 'reversed' ], true) && ($failed || ($final && in_array($state, [ 'processing', 'unknown' ], true)));
 
 			$this->answer($retry ? 'error' : 'OK', $retry ? 503 : 200);
 		}
@@ -95,6 +98,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 				Tools::redirect($this->context->link->getModuleLink('payneteasypayment', 'error', [ 'code' => 'check' ], true));
 				break;
 
+			case 'reversed':
 			case 'unknown':
 				Tools::redirect($this->context->link->getModuleLink('payneteasypayment', 'error', [ 'code' => 'unknown' ], true));
 				break;
