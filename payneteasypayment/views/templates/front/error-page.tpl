@@ -20,9 +20,13 @@
                 {block name='page_content_top'}{/block}
                 {block name='page_content'}
                     <div class="payment_error_payneteasypayment">
-                        <h1 class="text-xs-center">{l s='Payment error.' mod='payneteasypayment'}</h1>
+                        <h1 class="text-xs-center">{$pne_title|escape:'html':'UTF-8'}</h1>
                         <h2 class="text-xs-center">{$pne_text|escape:'html':'UTF-8'}</h2>
-                        {if $pne_cancelled}<p class="text-xs-center">{l s='Your order will be canceled.' mod='payneteasypayment'}</p>{/if}
+                        {if $pne_retry}<p class="text-xs-center"><a href="{$link->getPageLink('order', true)|escape:'html':'UTF-8'}" class="btn btn-primary">{l s='Back to payment' mod='payneteasypayment'}</a></p>{/if}
+                        {literal}<script>
+                            // a result is shown: the counter of the waiting page starts again next time
+                            try { Object.keys(sessionStorage).forEach(function (k) { if (k.indexOf('pne_wait') === 0) sessionStorage.removeItem(k) }) } catch (e) {}
+                        </script>{/literal}
                     </div>
                 {/block}
             </section>

@@ -15,8 +15,10 @@ class PayneteasypaymentErrorModuleFrontController extends ModuleFrontController 
 		# The text is chosen here by a code: nothing from the address or the gateway is shown
 		$code = is_scalar($c = Tools::getValue('code', '')) ? (string)$c : '';
 		$this->context->smarty->assign([
+			'pne_title' => $this->module->customerTitle($code),
 			'pne_text' => $this->module->customerText($code),
-			'pne_cancelled' => in_array($code, [ 'not_accepted', 'declined' ], true) ]);
+			# the customer may pay again (with another card or method) only when nothing was paid
+			'pne_retry' => in_array($code, [ 'not_accepted', 'declined', 'card' ], true) ]);
 
 		$this->setTemplate('module:payneteasypayment/views/templates/front/error-page.tpl');
 	}

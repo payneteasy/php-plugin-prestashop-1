@@ -49,9 +49,12 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 			if ($isCallback)
 				$this->answer('error', 503);
 
-			$this->wait();
+			$this->wait((int)$Order->id);
 			return;
 		}
+
+		# the result for the other orders of a cart split into several orders (one per carrier)
+		[ $others, $paynet_id ] = [ null, '' ];
 
 		try {
 			# the order is read again: a parallel response may have changed it while this one waited for the lock
@@ -59,23 +62,37 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 			$notified = $isCallback && $this->isSignedCallback((int)$Order->id) ? (string)$this->scalar('orderid') : null;
 			[ $state, $status, $html, $failed ] = $this->module->settle($Order, $notified);
 
-			if ('paid' === $state && !Payneteasypayment::isWaiting($Order) && (int)$Order->getCurrentState() !== (int)Configuration::get('PS_OS_PAYMENT'))
-				$this->module->privateNote($Order, 'PaynetEasy: the payment '.preg_replace('/\D/', '', (string)($status['paynet-order-id'] ?? '')).' was approved, but the order has another status now and was not changed. Check the order.');
-			elseif ('paid' === $state && Payneteasypayment::isWaiting($Order))
-				$Order->setCurrentState((int)Configuration::get('PS_OS_PAYMENT'));
-			elseif ('declined' === $state && (int)$Order->getCurrentState() === (int)Payneteasypayment::Cfg()->STATE_WAITING_ID)
+			$paynet_id = (string)($status['paynet-order-id'] ?? '');
+
+			if ('paid' === $state) {
+				# an order that waits gets a paid state (PS_OS_OUTOFSTOCK_PAID for goods out of stock)
+				if (!Payneteasypayment::markPaid($Order))
+					$this->module->privateNote($Order, 'PaynetEasy: the payment '.preg_replace('/\D/', '', $paynet_id).' was approved, but the order has another status now and was not changed. Check the order.');
+
+				$this->module->storeTransactionId($Order, $paynet_id);
+				$others = 'paid';
+			}
+			elseif ('declined' === $state && (int)$Order->getCurrentState() === (int)Payneteasypayment::Cfg()->STATE_WAITING_ID) {
 				$Order->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
+				$others = 'declined';
+			}
 			else
 				$this->module->noteSettled($Order, $state, $status);
 		}
 		finally
 			{ Payneteasypayment::unlock($lock); }
 
+		# The sale paid (or failed) all orders of the cart: each other order is settled with its own amount under its
+		# own lock, taken only after the lock of this order is released (two locks are never held together). Repeated on
+		# every answer until all are done: a notification gets an error answer while an order is not updated.
+		$othersDone = null === $others || $this->module->applyToOtherOrders($Order, $others, $paynet_id);
+
 		if ($isCallback) {
 			# The gateway repeats the notification when it is answered with an error: a failed status request, or a final
 			# result the gateway announces that its status does not show yet
 			$final = in_array($this->scalar('status'), [ 'approved', 'declined', 'filtered', 'error' ], true) && $this->isSignedCallback((int)$Order->id);
-			$retry = !in_array($state, [ 'paid', 'declined', 'mismatch', 'reversed' ], true) && ($failed || ($final && in_array($state, [ 'processing', 'unknown' ], true)));
+			$retry = !$othersDone
+				|| (!in_array($state, [ 'paid', 'declined', 'mismatch', 'reversed' ], true) && ($failed || ($final && in_array($state, [ 'processing', 'unknown' ], true))));
 
 			$this->answer($retry ? 'error' : 'OK', $retry ? 503 : 200);
 		}
@@ -105,7 +122,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 					$this->setTemplate('module:payneteasypayment/views/templates/front/processing.tpl');
 				}
 				else
-					$this->wait();
+					$this->wait((int)$Order->id);
 				break;
 
 			default:
@@ -128,15 +145,23 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 		{ return is_scalar($v = Tools::getValue($name, '')) ? trim((string)$v) : ''; }
 
 	# The customer waits for the result: the page asks again
-	private function wait(): void {
+	private function wait(int $order_id): void {
 		# after many attempts the page stops and tells the customer that the result is not known yet (a JSON string for the script)
-		$this->context->smarty->assign('pne_wait_over', json_encode(htmlspecialchars($this->module->customerText('unknown'), ENT_QUOTES, 'UTF-8'), JSON_HEX_TAG | JSON_HEX_AMP));
+		$this->context->smarty->assign([
+			'pne_wait_text' => $this->module->customerText('processing'),
+			'pne_wait_order' => $order_id,
+			'pne_wait_over' => json_encode(htmlspecialchars($this->module->customerText('unknown'), ENT_QUOTES, 'UTF-8'), JSON_HEX_TAG | JSON_HEX_AMP) ]);
 		$this->setTemplate('module:payneteasypayment/views/templates/front/3ds.tpl');
 	}
 
 	/** @return never */
 	private function answer(string $text, int $code = 200): void {
 		header('Content-Type: text/plain; charset=UTF-8');
+
+		# the gateway repeats a notification answered with 503
+		if (503 === $code)
+			header('Retry-After: 60');
+
 		http_response_code($code);
 		echo $text;
 		exit;

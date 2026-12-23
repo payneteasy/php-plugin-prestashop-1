@@ -17,7 +17,15 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 	# TRUE while an attempt of the order may be paid: until it is known that no earlier attempt is paid, and
 	# from the card sale request until it is known that it was not made. A payment form the customer has not
 	# got yet is not a payment.
-	private bool $maybeSold = true;
+	/** @var bool */
+	private $maybeSold = true;
+
+	# The change for the other orders of a cart split into several orders (waiting | declined), made after the lock of
+	# the order is released: two locks are never held together
+	/** @var Order|null */
+	private $othersOf = null;
+	/** @var string */
+	private $othersResult = '';
 
 	public function postProcess(): void {
 		# Any error of the shop (the database, a module on the change of the order status): the customer gets a text,
@@ -38,12 +46,17 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 				|| !$Cart->id_address_delivery || !Validate::isLoadedObject(new Customer((int)$Cart->id_customer)))
 			$this->go('index.php?controller=order&step=1');
 
+		# the module pays only a cart it is offered for: a currency enabled for the module, a country and a customer
+		# group allowed by its restrictions (the payment step of the shop shows it under the same conditions)
+		if (!Payneteasypayment::isSupported() || !$this->module->isAvailableFor($Cart))
+			$this->go($this->errorLink('not_accepted'));
+
 		$direct = !Payneteasypayment::Cfg()->IS_FORM;
 		$card = $direct ? $this->cardFromPost() : null;
 
-		# an invalid card is not sent anywhere: the customer corrects it
+		# an invalid card is not sent anywhere: the customer is told to correct it
 		if ($direct && null === $card)
-			$this->go($this->context->link->getPageLink('order', true, null, 'step=3'));
+			$this->go($this->errorLink('card'));
 
 		# The order of the cart is created (or found) under the lock of the cart; the payment itself runs under the
 		# lock of the order, the same lock the notification of the gateway and the return of the customer take.
@@ -73,6 +86,10 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 			unset($card);
 			Payneteasypayment::unlock($lock);
 		}
+
+		# the customer's page does not depend on it: an order not updated now is updated by the next result
+		if (null !== $this->othersOf)
+			$this->module->applyToOtherOrders($this->othersOf, $this->othersResult);
 
 		$this->go($target);
 	}
@@ -132,8 +149,11 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 		$this->maybeSold = false;
 
 		# a declined order is paid again: it waits for the result of the new sale
-		if (in_array((int)$Order->getCurrentState(), [ (int)Configuration::get('PS_OS_ERROR') ], true))
+		if (in_array((int)$Order->getCurrentState(), [ (int)Configuration::get('PS_OS_ERROR') ], true)) {
 			$Order->setCurrentState((int)Payneteasypayment::Cfg()->STATE_WAITING_ID);
+			# the other orders of the cart are paid by the same sale
+			[ $this->othersOf, $this->othersResult ] = [ $Order, 'waiting' ];
+		}
 
 		[ $marker, $requested, $data ] = [ 0, false, [] ];
 
@@ -210,8 +230,10 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 
 	# The order is failed and the customer is told so; the sale did not start
 	private function fail(Order $Order, string $code): string {
-		if (Payneteasypayment::isWaiting($Order))
+		if (Payneteasypayment::isWaiting($Order)) {
 			$Order->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
+			[ $this->othersOf, $this->othersResult ] = [ $Order, 'declined' ];
+		}
 
 		return $this->errorLink($code);
 	}
@@ -224,7 +246,7 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 
 	# The card from the posted form: only scalar values of the right shape, otherwise null
 	private function cardFromPost(): ?array {
-		$field = fn(string $k): string => is_scalar($v = $_POST[$k] ?? '') ? trim((string)$v) : '';
+		$field = function(string $k): string { return is_scalar($v = $_POST[$k] ?? '') ? trim((string)$v) : ''; };
 
 		$card = [
 			'credit_card_number' => preg_replace('/\D+/', '', $field('credit_card_number')),
@@ -247,7 +269,7 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 		$Address = new Address($Cart->id_address_delivery);
 		$Customer = new Customer((int)$Cart->id_customer);
 
-		$_fn_Url = fn($type='confirmation', array $extra=[]) => $this->context->link->getModuleLink('payneteasypayment', $type, array_merge([ 'order_id' => (int)$Order->id, 'secure_key' => (string)$Cart->secure_key ], $extra), true);
+		$_fn_Url = function($type='confirmation', array $extra=[]) use ($Order, $Cart) { return $this->context->link->getModuleLink('payneteasypayment', $type, array_merge([ 'order_id' => (int)$Order->id, 'secure_key' => (string)$Cart->secure_key ], $extra), true); };
 
 		$data = [
 			'client_orderid' => (string)$Order->id,
