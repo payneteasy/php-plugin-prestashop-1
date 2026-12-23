@@ -98,7 +98,8 @@ namespace Payneteasy {
 			foreach ($hidden as $k)
 				$new->cfg[ $new->allowed_key($k, true) ] = [ '', null, null, self::HIDDEN ];
 
-			$loaded = @unserialize($on_load() ?: '');
+			# settings are plain values: no object is created from the stored text
+			$loaded = @unserialize((string)($on_load() ?: ''), [ 'allowed_classes' => false ]);
 			if (is_array($loaded))
 				foreach ($loaded as $k => $v)
 					$new->cfg[$k][0] = $v;
@@ -197,17 +198,27 @@ namespace Payneteasy {
 		public static function is_debug_mode(): bool
 			{ return self::DEBUG_MODE || ($_SERVER['DEBUG_MODE'] ?? false); }
 
+		# The daily check of the latest release on GitHub. $stored_ver_date is "<version> <date>" of the last check:
+		# the newest version found (without the "v" prefix) or the installed one. True while a newer version is known.
 		public static function got_upgrade(string $repo, string $curr_ver, string $stored_ver_date, callable $on_upd): bool {
-			if ($stored_ver_date == "$curr_ver ".date('Y-m-d')) # check is daily
-				return false;
+			$today = date('Y-m-d');
+			$parts = explode(' ', trim($stored_ver_date));
+			$stored_ver = ltrim((string)($parts[0] ?? ''), 'v');
+			$stored_date = (string)($parts[1] ?? '');
 
-			[ $stored_ver ] = explode(' ', $stored_ver_date ?: '0');
-
-			if ($stored_ver && $stored_ver != $curr_ver)
+			# a newer version found by an earlier check is reported until the module is updated to it
+			if (preg_match('/^(?:\d+\.){1,2}\d+$/', $stored_ver) && version_compare($stored_ver, $curr_ver, '>'))
 				return true;
 
+			if ($stored_date === $today) # check is daily
+				return false;
+
+			# the check of today is stored before the request: a failed request (no access to GitHub) is not repeated
+			# on every page of the admin section
+			$on_upd("$curr_ver $today");
+
 			$Curl = curl_init($url = sprintf('https://api.github.com/repos/%s/releases/latest', $repo));
-			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 20,
+			curl_setopt_array($Curl, [ CURLOPT_USERAGENT => self::USERAGENT, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 5,
 				CURLOPT_PROTOCOLS => CURLPROTO_HTTPS ]);
 
 			$response = curl_exec($Curl);
@@ -217,20 +228,35 @@ namespace Payneteasy {
 			elseif (($err = curl_getinfo($Curl, CURLINFO_HTTP_CODE)) != 200)
 				$errmsg = "Version request error, HTTP code: '{$err}'";
 
-			if (!empty($errmsg))
-				throw new PneException($errmsg);
-			elseif (empty($response))
-				throw new PneException('Version response is empty');
-
 			if (PHP_VERSION_ID < 80000)
 				curl_close($Curl);
 
-			if (!preg_match('/\bv?(?:\d+\.){1,2}\d+$/', ($tag = array_reverse(preg_split('/ +/', (json_decode($response, true)['name'])))[0]), $match))
-				throw new PneException("Version tag is malformed: '$tag'");
+			if (!empty($errmsg))
+				throw new PneException($errmsg);
+			elseif (!is_string($response) || '' === $response)
+				throw new PneException('Version response is empty');
 
-			$on_upd($match[0].' '.date('Y-m-d'));
+			# the release name ends with the version ("... v1.5.7"); the tag is the fallback
+			$json = json_decode($response, true);
+			$name = '';
 
-			return version_compare($match[0], $curr_ver, '>');
+			foreach ([ 'tag_name', 'name' ] as $key) {
+				if (is_array($json) && is_string($json[$key] ?? null) && '' !== trim($json[$key]))
+					$name = trim($json[$key]);
+			}
+
+			$words = preg_split('/\s+/', $name) ?: [ '' ];
+			$tag = (string)end($words);
+
+			if (!preg_match('/\bv?((?:\d+\.){1,2}\d+)$/', $tag, $match))
+				throw new PneException('Version tag is malformed: \''.substr(preg_replace('/[^\w .-]/', '', $tag), 0, 40).'\'');
+
+			if (!version_compare($match[1], $curr_ver, '>'))
+				return false;
+
+			$on_upd($match[1].' '.$today);
+
+			return true;
 		}
 
 		public function is_auth_valid(): bool {

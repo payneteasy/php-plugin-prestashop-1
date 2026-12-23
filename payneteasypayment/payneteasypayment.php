@@ -10,7 +10,11 @@ if (!defined('_PS_VERSION_'))
 
 use PrestaShop\PrestaShop\Core\Payment\PaymentOption;
 
-include_once('Payneteasy.lib.php');
+# The library needs PHP 7.4. This file and the front controllers are kept parseable on PHP 7.1 (the oldest PHP
+# of PrestaShop 1.7.8 and newer), so that an older PHP gets a refused installation instead of a parse error.
+if (PHP_VERSION_ID >= 70400)
+	include_once('Payneteasy.lib.php');
+
 use Payneteasy\PneApi;
 use Payneteasy\PneConfig;
 use Payneteasy\PneException;
@@ -25,7 +29,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.6';
+		$this->version = '1.5.7';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -37,22 +41,33 @@ class Payneteasypayment extends PaymentModule {
 		$this->description = $this->l('Accept card for online payment with Payneteasy');
 		$this->confirmUninstall = $this->l('Are you sure you want to uninstall plugin?');
 
+		# The check for a new version runs once a day in the admin section; no error of it stops the page
 		try {
-			if (@Context::getContext()->controller->controller_type == 'admin'
-					&& PneApi::got_upgrade(self::REPO, $this->version, self::Cfg()->VER_CHECK, function($v){ self::Cfg()->VER_CHECK = $v; self::Cfg()->save(); }))
+			if (!self::isSupported())
+				$this->warning = $this->l('This module requires PHP 7.4 or newer.');
+			elseif (@Context::getContext()->controller->controller_type == 'admin'
+					&& PneApi::got_upgrade(self::REPO, $this->version, (string)self::Cfg()->VER_CHECK, function($v) { self::Cfg()->VER_CHECK = (string)$v; self::Cfg()->save(); }))
 				$this->warning = 'New version is available for download.';
 		}
-		catch (PneException $E)
-			{ $this->warning = $E->getMessage().', check server error log.'; }
+		catch (\Throwable $E) {
+			if (!($E instanceof PneException))
+				error_log('Payneteasy: the check for a new version failed ('.get_class($E).' at '.basename($E->getFile()).':'.$E->getLine().')');
+
+			$this->warning = 'The check for a new version failed, check server error log.';
+		}
 	}
+
+	# The library is loaded only on PHP 7.4 and newer
+	public static function isSupported(): bool
+		{ return PHP_VERSION_ID >= 70400 && class_exists('Payneteasy\PneApi', false); }
 
 	public static function Cfg() {
 		if (!isset(self::$_Cfg)) {
 			self::$_Cfg = PneConfig::handler(
-				fn() => Configuration::get(self::CFG_NAME),
-				fn($v) => Configuration::updateValue(self::CFG_NAME, $v),
-				fn($k) => Tools::getValue($k),
-				fn() => Configuration::deleteByName(self::CFG_NAME),
+				function() { return Configuration::get(self::CFG_NAME); },
+				function($v) { return Configuration::updateValue(self::CFG_NAME, $v); },
+				function($k) { return Tools::getValue($k); },
+				function() { return Configuration::deleteByName(self::CFG_NAME); },
 				[ 'CANCEL_STATE' ], [ 'STATE_WAITING_ID', 'VER_CHECK' ]);
 		}
 
@@ -154,7 +169,7 @@ class Payneteasypayment extends PaymentModule {
 	public static function attemptIds(int $order_id): array {
 		self::ensureSchema();
 
-		return array_map(fn($r) => (string)$r['paynet_order_id'],
+		return array_map(function($r) { return (string)$r['paynet_order_id']; },
 			Db::getInstance()->executeS('SELECT `paynet_order_id` FROM `'.self::attemptsTable().'` WHERE `merchant_order_id`='.(int)$order_id.' AND `paynet_order_id`>0 ORDER BY `id` DESC LIMIT 5') ?: []);
 	}
 
@@ -195,9 +210,25 @@ class Payneteasypayment extends PaymentModule {
 			'declined' => $this->l('The payment was declined. Please try again or choose another payment method.'),
 			'unknown' => $this->l('The result of the payment is not known yet. Please do not pay again: check the order in your account or contact us.'),
 			'check' => $this->l('The payment has to be checked by the shop. Please contact us.'),
+			'processing' => $this->l('The payment is being processed. This page will update itself; please do not pay for the order again.'),
+			'card' => $this->l('The card details are not valid. Please check them and try again.'),
 			'error' => $this->l('The payment was not completed. Please try again later or contact us.') ];
 
 		return $texts[$code] ?? $texts['error'];
+	}
+
+	# The title of the page of a customer text: an error only when the payment did not happen
+	public function customerTitle(string $code): string {
+		$titles = [
+			'not_accepted' => $this->l('Payment not started'),
+			'declined' => $this->l('Payment declined'),
+			'unknown' => $this->l('Payment result not known yet'),
+			'check' => $this->l('Payment is being checked'),
+			'processing' => $this->l('Payment in progress'),
+			'card' => $this->l('Check the card details'),
+			'error' => $this->l('Payment not completed') ];
+
+		return $titles[$code] ?? $titles['error'];
 	}
 
 	# The private note of a result that needs the merchant: a payment whose money was returned, or one approved for
@@ -206,8 +237,9 @@ class Payneteasypayment extends PaymentModule {
 		$id = preg_replace('/\D/', '', is_array($status) || $status instanceof ArrayAccess ? (string)($status['paynet-order-id'] ?? '') : '');
 
 		if ('reversed' === $state)
-			$this->privateNote($Order, 'PaynetEasy: all or part of the money of the payment '.$id
-				.' was returned at the gateway (refund or chargeback). Check the payment in the PaynetEasy account and the status of the order.');
+			$this->noteCart($Order, 'PaynetEasy: all or part of the money of the payment '.$id
+				.' was returned at the gateway (refund or chargeback). Check the payment in the PaynetEasy account and the status of the order'
+				.($this->otherOrderIds($Order) ? 's of the cart (orders '.implode(', ', $this->cartOrderIds($Order)).').' : '.'));
 		elseif ('mismatch' === $state)
 			$this->privateNote($Order, 'PaynetEasy: the payment '.$id
 				.' was approved for '.preg_replace('/[^0-9.]/', '', (string)($status['amount'] ?? '')).' '.preg_replace('/[^A-Za-z]/', '', (string)($status['currency'] ?? ''))
@@ -256,6 +288,124 @@ class Payneteasypayment extends PaymentModule {
 	public static function isWaiting(Order $Order): bool
 		{ return in_array((int)$Order->getCurrentState(), [ (int)self::Cfg()->STATE_WAITING_ID, (int)Configuration::get('PS_OS_ERROR') ], true); }
 
+	# A cart that PrestaShop split into several orders (one per carrier) is paid by one sale under the number of the
+	# first order, for the total of all of them (getOrdersTotalPaid). The ids of the other orders of the cart: the same
+	# cart, reference and module.
+	public function otherOrderIds(Order $Order): array {
+		if ('' === (string)$Order->reference)
+			return [];
+
+		return array_map('intval', array_column(Db::getInstance()->executeS('SELECT `id_order` FROM `'._DB_PREFIX_.'orders` WHERE `id_cart`='.(int)$Order->id_cart
+			." AND `reference`='".pSQL((string)$Order->reference)."' AND `module`='".pSQL($this->name)."' AND `id_order`<>".(int)$Order->id.' ORDER BY `id_order`') ?: [], 'id_order'));
+	}
+
+	# All orders of the cart of the order, its own included, in the order of their ids
+	public function cartOrderIds(Order $Order): array {
+		$ids = array_merge([ (int)$Order->id ], $this->otherOrderIds($Order));
+		sort($ids);
+
+		return $ids;
+	}
+
+	# The same private note on every order of the cart of the order
+	public function noteCart(Order $Order, string $text): void {
+		$this->privateNote($Order, $text);
+
+		foreach ($this->otherOrderIds($Order) as $id) {
+			$Other = new Order($id);
+
+			if (Validate::isLoadedObject($Other))
+				$this->privateNote($Other, $text);
+		}
+	}
+
+	# The covering approval of the sale moves an order that waits for it to a paid state: PS_OS_PAYMENT, or
+	# PS_OS_OUTOFSTOCK_PAID for an order of goods out of stock. True when the order is paid now (or was already),
+	# false when it has another state, which is not changed.
+	public static function markPaid(Order $Order): bool {
+		$current = (int)$Order->getCurrentState();
+		[ $paid, $stock_paid, $stock_unpaid ] = [ (int)Configuration::get('PS_OS_PAYMENT'), (int)Configuration::get('PS_OS_OUTOFSTOCK_PAID'), (int)Configuration::get('PS_OS_OUTOFSTOCK_UNPAID') ];
+
+		if ($current === $paid || ($stock_paid > 0 && $current === $stock_paid))
+			return true;
+
+		if (self::isWaiting($Order)) {
+			$Order->setCurrentState($paid);
+			return true;
+		}
+
+		if ($stock_unpaid > 0 && $stock_paid > 0 && $current === $stock_unpaid) {
+			$Order->setCurrentState($stock_paid);
+			return true;
+		}
+
+		return false;
+	}
+
+	# The result of the sale applies to the other orders of the cart too. The caller has released the lock of the
+	# sale's own order first: two locks are never held together (an older MySQL releases the first lock on a second
+	# GET_LOCK). Each other order is changed under its own lock. paid: an order that waits gets a paid state (its own
+	# amount is recorded as its payment by the shop), one the shop changed meanwhile gets a note; declined: an order that
+	# waits for payment gets PS_OS_ERROR; waiting: an order failed by an attempt waits again for the new sale.
+	# False when an order was not updated (busy or an error): the gateway notification is then answered with an error
+	# and repeated.
+	public function applyToOtherOrders(Order $Order, string $result, string $paynet_id = ''): bool {
+		$done = true;
+
+		foreach ($this->otherOrderIds($Order) as $id) {
+			$lock = 'payneteasy_order_'.$id;
+
+			if (!self::lock($lock, 10)) {
+				error_log('Payneteasy: order '.$id.' of the cart of order '.(int)$Order->id.' is busy, its status was not changed');
+				$done = false;
+				continue;
+			}
+
+			try {
+				$Other = new Order($id);
+
+				if (!Validate::isLoadedObject($Other))
+					continue;
+
+				$current = (int)$Other->getCurrentState();
+
+				if ('paid' === $result) {
+					if (!self::markPaid($Other))
+						$this->privateNote($Other, 'PaynetEasy: the payment '.preg_replace('/\D/', '', $paynet_id).' of order '.(int)$Order->id
+							.' covering this order was approved, but this order has another status now and was not changed. Check the order.');
+				}
+				elseif ('declined' === $result && $current === (int)self::Cfg()->STATE_WAITING_ID)
+					$Other->setCurrentState((int)Configuration::get('PS_OS_ERROR'));
+				elseif ('waiting' === $result && $current === (int)Configuration::get('PS_OS_ERROR'))
+					$Other->setCurrentState((int)self::Cfg()->STATE_WAITING_ID);
+			}
+			catch (\Throwable $e) {
+				error_log('Payneteasy: the status of order '.$id.' of the cart of order '.(int)$Order->id.' was not changed ('.get_class($e).')');
+				$done = false;
+			}
+			finally
+				{ self::unlock($lock); }
+		}
+
+		return $done;
+	}
+
+	# The gateway id of an approved sale is written into the payments of the orders that have none yet
+	public function storeTransactionId(Order $Order, string $paynet_id): void {
+		if (!preg_match('/^[1-9]\d{0,19}$/', $paynet_id))
+			return;
+
+		try {
+			foreach ($Order->getOrderPaymentCollection() as $Payment)
+				if ('' === (string)$Payment->transaction_id && (string)$Payment->payment_method === (string)$this->displayName) {
+					$Payment->transaction_id = $paynet_id;
+					$Payment->update();
+				}
+		}
+		catch (\Throwable $e)
+			{ error_log('Payneteasy: the payment id of order '.(int)$Order->id.' was not stored ('.get_class($e).')'); }
+	}
+
 	# What the gateway says about the attempts of the order, newest first.
 	# Returns [ state, $status (the answer deciding), $html (the 3-D Secure page of the gateway), $failed ]
 	# state: paid | mismatch | reversed | declined | processing | unknown | none
@@ -299,14 +449,14 @@ class Payneteasypayment extends PaymentModule {
 				if (self::isPaidInFull($Order, $status))
 					return [ 'paid', $status, null, $failed ];
 
-				$mismatch ??= $status;
+				$mismatch = $mismatch ?? $status;
 			}
 			# The money of this sale was returned at the gateway (a refund or a chargeback): it is not a payment, and it
 			# is not a decline either: no new sale is made until the shop has checked it
 			elseif ($state === 'approved' && in_array(strtolower(trim((string)($status['transaction-type'] ?? ''))), [ 'reversal', 'chargeback' ], true))
-				$reversed ??= $status;
+				$reversed = $reversed ?? $status;
 			elseif (in_array($state, [ 'declined', 'filtered', 'error' ], true))
-				$declined ??= $status;
+				$declined = $declined ?? $status;
 			elseif ($state !== 'approved') {
 				$processing = true;
 
@@ -409,6 +559,11 @@ class Payneteasypayment extends PaymentModule {
 	}
 
 	public function install() {
+		if (PHP_VERSION_ID < 70400) {
+			$this->_errors[] = $this->l('This module requires PHP 7.4 or newer.');
+			return false;
+		}
+
 		if (!extension_loaded('curl')) {
 			$this->_errors[] = $this->l('You have to enable the cURL extension on your server to install this module');
 			return false;
@@ -623,7 +778,7 @@ class Payneteasypayment extends PaymentModule {
 	public function hookPaymentOptions($params) {
 		$cart = $params['cart'];
 
-		if (!Validate::isLoadedObject($cart) || !$this->checkCurrency($cart))
+		if (!self::isSupported() || !Validate::isLoadedObject($cart) || !$this->checkCurrency($cart))
 			return [];
 
 		if (self::Cfg()->IS_FORM) {
@@ -643,7 +798,7 @@ class Payneteasypayment extends PaymentModule {
 	private function generateEmbeddedForm() {
 		[ $cc, $cvv, $year, $mon, $name ] = self::Cfg()->IS_LIVE
 			? [ '', '', '', '', '' ]
-			: [ 4444_5555_6666_1111, 123, date('Y')+2, 12, 'Test Name' ];
+			: [ 4444555566661111, 123, date('Y')+2, 12, 'Test Name' ];
 
 		$this->context->smarty->assign([
 			'card_number_value'     => $cc,
@@ -668,7 +823,20 @@ class Payneteasypayment extends PaymentModule {
 		return $Option;
 	}
 
-	private function checkCurrency(Cart $Cart): bool {
+	# The module is offered for the cart: its currency is enabled for the module, and the country of the invoice
+	# address and the customer group are allowed by the module restrictions (the payment step of the shop checks the same)
+	public function isAvailableFor(Cart $Cart): bool {
+		if (!$this->checkCurrency($Cart))
+			return false;
+
+		foreach (Module::getPaymentModules() ?: [] as $row)
+			if ((string)($row['name'] ?? '') === $this->name)
+				return true;
+
+		return false;
+	}
+
+	public function checkCurrency(Cart $Cart): bool {
 		$Currency = new Currency($Cart->id_currency);
 		$currencies_module = $this->getCurrency($Cart->id_currency);
 
@@ -699,14 +867,53 @@ class Payneteasypayment extends PaymentModule {
 
 		$this->context->smarty->assign([
 			'moduleName' => $this->name,
-			'transaction' => $transaction,
-			'transactionsLink' => $this->context->link->getModuleLink( $this->name, 'account') ]);
+			'transaction' => $transaction ]);
 
 		return $this->display(__FILE__, 'views/templates/hook/displayPaymentReturn.tpl');
 	}
 
+	# What the status of the payment shows after its refund request: done (the last operation is the refund, approved,
+	# and the refunded total of the payment grew by its amount), refused (the refund was declined) or unknown (no
+	# status, the refund is not visible yet or still in progress). The status is asked a few times with a pause.
+	private function refundOutcome(Order $Order, string $id, array $before): string {
+		$cents = function($v) { return is_scalar($v) && preg_match('/^\d+(\.\d{1,2})?$/', trim((string)$v)) ? (int)round((float)trim((string)$v) * 100) : null; };
+		[ $amount, $refunded ] = [ $cents($before['amount'] ?? ''), $cents($before['total-reversal-amount'] ?? '0') ?? 0 ];
+
+		for ($i = 0; $i < 3; $i++) {
+			if ($i)
+				sleep(2);
+
+			try
+				{ $status = self::Api()->status([ 'client_orderid' => (string)$Order->id, 'orderid' => $id ]); }
+			catch (PneUnknownResultException $e)
+				{ break; } # the gateway does not answer now: no more waiting in the admin page
+			catch (\Throwable $e)
+				{ continue; }
+
+			if (($status['merchant-order-id'] ?? '') !== (string)$Order->id || ($status['paynet-order-id'] ?? '') !== $id
+					|| strtolower(trim((string)($status['transaction-type'] ?? ''))) !== 'reversal')
+				continue;
+
+			$state = trim((string)($status['status'] ?? ''));
+
+			if (in_array($state, [ 'declined', 'filtered', 'error' ], true))
+				return 'refused';
+
+			if ('approved' === $state) {
+				$total = $cents($status['total-reversal-amount'] ?? '');
+
+				return null !== $amount && null !== $total && $total - $refunded === $amount ? 'done' : 'unknown';
+			}
+		}
+
+		return 'unknown';
+	}
+
 	public function hookActionOrderStatusPostUpdate($params) {
 		$lock = null;
+
+		if (!self::isSupported())
+			return;
 
 		try {
 			$cancel = (int)self::Cfg()->CANCEL_STATE;
@@ -715,6 +922,20 @@ class Payneteasypayment extends PaymentModule {
 
 			if ($cancel <= 0 || !is_object($OrderState) || (int)$OrderState->id !== $cancel || !Validate::isLoadedObject($Order) || $Order->module !== $this->name)
 				return;
+
+			# A cart split into several orders is paid by one sale for all of them: no automatic refund (it would return
+			# the money of the other orders too), the merchant refunds it and updates the orders; every order gets the note
+			if ($this->otherOrderIds($Order)) {
+				$ids = [];
+
+				foreach ($this->cartOrderIds($Order) as $cart_order_id)
+					$ids = array_merge($ids, self::attemptIds($cart_order_id));
+
+				$this->noteCart($Order, 'PaynetEasy: this order is part of a cart split into several orders (orders '.implode(', ', $this->cartOrderIds($Order))
+					.'), paid by '.($ids ? 'the PaynetEasy payment '.implode(', ', array_unique($ids)) : 'one PaynetEasy payment').' for the whole cart. The automatic refund'
+					.' was not requested: if the cart was paid, refund it manually in the PaynetEasy account and update the other orders of the cart.');
+				return;
+			}
 
 			# one refund of the order at a time
 			if (!self::lock($lock = 'payneteasy_order_'.(int)$Order->id, 30)) {
@@ -738,15 +959,38 @@ class Payneteasypayment extends PaymentModule {
 						|| ($status['status'] ?? '') !== 'approved' || strtolower((string)($status['transaction-type'] ?? 'sale')) !== 'sale')
 					continue;
 
+				$pid = preg_replace('/\D/', '', $id);
+
 				try
 					{ $response = self::Api()->return([ 'client_orderid' => (string)$Order->id, 'orderid' => $id, 'amount' => (string)$status['amount'],
 						'currency' => (string)$status['currency'], 'comment' => $this->l('Order cancel') ]); }
 				catch (\Throwable $e) {
-					$this->privateNote($Order, 'PaynetEasy: no answer to the refund request of the payment '.preg_replace('/\D/', '', $id).'. The refund may have been made: check it in the PaynetEasy account before refunding again.');
+					# The request did not leave or the gateway refused it (an error answer): the refund was not made
+					if ($e instanceof PneException && !($e instanceof PneUnknownResultException)) {
+						$this->privateNote($Order, 'PaynetEasy: the refund request of the payment '.$pid.' was not accepted (not sent or refused by the gateway). The refund was not made: refund the payment in the PaynetEasy account.');
+						return;
+					}
+
+					# No answer to a request that may have reached the gateway: the status of the payment tells whether the refund was made
+					$response = null;
+				}
+
+				if (null !== $response && ($response['type'] ?? '') === 'error') {
+					$this->privateNote($Order, 'PaynetEasy: the gateway refused the refund of the payment '.$pid.'. The refund was not made: refund the payment in the PaynetEasy account.');
 					return;
 				}
 
-				$this->privateNote($Order, 'PaynetEasy: refund of the payment '.preg_replace('/\D/', '', $id).' was requested, answer: '.preg_replace('/[^a-z -]/i', '', (string)($response['type'] ?? '')).' '.preg_replace('/[^a-z]/i', '', (string)($response['status'] ?? '')));
+				$outcome = $this->refundOutcome($Order, $id, $status);
+
+				if ('done' === $outcome)
+					$this->privateNote($Order, 'PaynetEasy: the refund of the payment '.$pid.' was made ('.preg_replace('/[^0-9.]/', '', (string)$status['amount']).' '.preg_replace('/[^A-Za-z]/', '', (string)$status['currency']).').');
+				elseif ('refused' === $outcome)
+					$this->privateNote($Order, 'PaynetEasy: the gateway declined the refund of the payment '.$pid.'. The refund was not made: refund the payment in the PaynetEasy account.');
+				elseif (null === $response)
+					$this->privateNote($Order, 'PaynetEasy: no answer to the refund request of the payment '.$pid.', and its status does not show the refund yet. The refund may have been made: check it in the PaynetEasy account before refunding again.');
+				else
+					$this->privateNote($Order, 'PaynetEasy: the refund of the payment '.$pid.' was accepted by the gateway, its result is not shown yet. Check it in the PaynetEasy account before refunding again.');
+
 				$refunded = true;
 				break;
 			}
@@ -775,8 +1019,22 @@ class Payneteasypayment extends PaymentModule {
 		if (strcasecmp($Order->module, 'payneteasypayment'))
 			return false;
 
-		if ($Order->getCurrentOrderState()->id != (int)Configuration::get('PS_OS_ERROR'))
+		# "confirmed" only for a paid order (PS_OS_PAYMENT and the states the shop moves it to later); an order that
+		# waits for the result of its payment is not shown as declined either
+		$current = (int)$Order->getCurrentState();
+		$paid = array_map(function($k) { return (int)Configuration::get($k); }, [ 'PS_OS_PAYMENT', 'PS_OS_OUTOFSTOCK_PAID', 'PS_OS_PREPARATION', 'PS_OS_SHIPPING', 'PS_OS_DELIVERED' ]);
+		$waiting = [ (int)self::Cfg()->STATE_WAITING_ID, (int)Configuration::get('PS_OS_OUTOFSTOCK_UNPAID') ];
+		# a custom state the shop marks as paid counts too, but never a refunded or cancelled order
+		$State = $Order->getCurrentOrderState();
+		$notPaid = array_map(function($k) { return (int)Configuration::get($k); }, [ 'PS_OS_REFUND', 'PS_OS_CANCELED', 'PS_OS_ERROR' ]);
+		$customPaid = $State && !empty($State->paid) && !in_array($current, array_merge($notPaid, $waiting), true);
+
+		if (in_array($current, $paid, true) || $customPaid)
 			$this->context->smarty->assign('status', 'ok');
+		elseif ($current === (int)Configuration::get('PS_OS_ERROR'))
+			$this->context->smarty->assign('status', 'failed');
+		else
+			$this->context->smarty->assign([ 'status' => 'other', 'pne_text' => $this->customerText(in_array($current, $waiting, true) ? 'unknown' : 'check') ]);
 
 		$this->context->smarty->assign(
 			[ 'id_order' => $Order->id,
