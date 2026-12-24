@@ -34,11 +34,33 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 		$isCallback = (string)$this->scalar('callback') === '1';
 		$Order = new Order((int)$this->scalar('order_id'));
 
-		# An unknown order, another module's order or a wrong key: the same answer as for any other request
+		# An unknown order, another module's order or a wrong key: the same answer for any order, whatever its state
+		# (a notification gets 400, a browser goes to the checkout), with no lock, no gateway request and no write.
+		# A notification of the gateway always comes to the address with the key of the cart (server_callback_url).
 		$Cart = Validate::isLoadedObject($Order) && $Order->module === $this->module->name ? new Cart((int)$Order->id_cart) : null;
 
 		if (!$Cart || !Validate::isLoadedObject($Cart) || !hash_equals((string)$Cart->secure_key, (string)$this->scalar('secure_key')) || '' === (string)$Cart->secure_key)
-			$isCallback ? $this->answer('OK') : Tools::redirect('index.php?controller=order&step=1');
+			$isCallback ? $this->answer('error', 400) : Tools::redirect('index.php?controller=order&step=1');
+
+		$signed = $this->isSignedCallback((int)$Order->id);
+
+		# Not more than one status run in a few seconds, decided before the lock of the order is taken (the window takes
+		# a lock of its own, two locks are never held together):
+		# - the same signed notification is processed once in the window, a repeat is asked to come again later;
+		# - a customer return signed by the gateway brings the result and is processed, only the same signed return
+		#   repeated within the window is not;
+		# - any other request with the key of the cart asks the gateway about the order once in the window: within it the
+		#   customer gets the waiting page, which asks again by itself
+		$control = strtolower($this->scalar('control'));
+		$window = $signed ? ($isCallback ? 'n:' : 'r:').(int)$Order->id.':'.$control : 'o:'.(int)$Order->id;
+
+		if (!Payneteasypayment::claimWindow($window)) {
+			if ($isCallback)
+				$this->answer('error', 503, 3);
+
+			$this->wait((int)$Order->id);
+			return;
+		}
 
 		Payneteasypayment::ensureSchema();
 
@@ -59,7 +81,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 		try {
 			# the order is read again: a parallel response may have changed it while this one waited for the lock
 			$Order = new Order((int)$Order->id);
-			$notified = $isCallback && $this->isSignedCallback((int)$Order->id) ? (string)$this->scalar('orderid') : null;
+			$notified = $isCallback && $signed ? (string)$this->scalar('orderid') : null;
 			[ $state, $status, $html, $failed ] = $this->module->settle($Order, $notified);
 
 			$paynet_id = (string)($status['paynet-order-id'] ?? '');
@@ -90,7 +112,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 		if ($isCallback) {
 			# The gateway repeats the notification when it is answered with an error: a failed status request, or a final
 			# result the gateway announces that its status does not show yet
-			$final = in_array($this->scalar('status'), [ 'approved', 'declined', 'filtered', 'error' ], true) && $this->isSignedCallback((int)$Order->id);
+			$final = in_array($this->scalar('status'), [ 'approved', 'declined', 'filtered', 'error' ], true) && $signed;
 			$retry = !$othersDone
 				|| (!in_array($state, [ 'paid', 'declined', 'mismatch', 'reversed' ], true) && ($failed || ($final && in_array($state, [ 'processing', 'unknown' ], true))));
 
@@ -155,12 +177,12 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 	}
 
 	/** @return never */
-	private function answer(string $text, int $code = 200): void {
+	private function answer(string $text, int $code = 200, int $retry = 60): void {
 		header('Content-Type: text/plain; charset=UTF-8');
 
 		# the gateway repeats a notification answered with 503
 		if (503 === $code)
-			header('Retry-After: 60');
+			header('Retry-After: '.$retry);
 
 		http_response_code($code);
 		echo $text;

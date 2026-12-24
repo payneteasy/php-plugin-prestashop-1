@@ -29,7 +29,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.7';
+		$this->version = '1.5.8';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -202,6 +202,82 @@ class Payneteasypayment extends PaymentModule {
 
 	public static function unlock(string $name): void
 		{ Db::getInstance()->getValue("SELECT RELEASE_LOCK('".pSQL(substr($name.'_'.md5(_DB_PREFIX_.(defined('_DB_NAME_') ? _DB_NAME_ : '')), 0, 60))."')"); }
+
+	# ---- the window of the status requests: the customer of an order asks the gateway about it at most once in
+	# WINDOW_MS, and the same signed notification is processed at most once in it
+
+	private const WINDOW_MS = 3000;
+
+	public static function windowTable(): string
+		{ return _DB_PREFIX_.'payneteasy_status_window'; }
+
+	# Creates the window table when it is missing (installations of earlier versions); false when it is not usable
+	public static function ensureWindowTable(): bool {
+		static $ready = null;
+
+		if (null !== $ready)
+			return $ready;
+
+		$Db = Db::getInstance();
+		$t = self::windowTable();
+		$like = "SHOW TABLES LIKE '".pSQL(addcslashes($t, '%_'))."'";
+
+		try {
+			if (!$Db->executeS($like, true, false))
+				$Db->execute("CREATE TABLE IF NOT EXISTS `$t` (`wkey` CHAR(40) NOT NULL, `asked` BIGINT UNSIGNED NOT NULL, PRIMARY KEY (`wkey`)) ENGINE="._MYSQL_ENGINE_.' DEFAULT CHARSET=utf8');
+
+			return $ready = (bool)$Db->executeS($like, true, false);
+		}
+		catch (\Throwable $e)
+			{ return $ready = false; }
+	}
+
+	# Takes the window of a key: false when the key was taken less than WINDOW_MS ago, or when another request is
+	# taking it at this moment. When the window can not be stored the request is not limited.
+	# Never called while another lock is held: MySQL before 5.7 keeps one GET_LOCK per connection, a second
+	# GET_LOCK would release the first one.
+	public static function claimWindow(string $key): bool {
+		# false once the window could not be stored in this request
+		static $usable = true;
+
+		if (!$usable || !self::ensureWindowTable())
+			return true;
+
+		$hash = sha1($key);
+		$lock = 'payneteasy_w_'.substr($hash, 0, 24);
+
+		try {
+			if (!self::lock($lock, 2))
+				return false;
+		}
+		catch (\Throwable $e)
+			{ return true; }
+
+		try {
+			$Db = Db::getInstance();
+			$t = self::windowTable();
+			$now = (int)floor(microtime(true) * 1000);
+			$last = (int)$Db->getValue("SELECT `asked` FROM `$t` WHERE `wkey`='$hash'", false);
+
+			if ($last > 0 && $now >= $last && $now - $last < self::WINDOW_MS)
+				return false;
+
+			if (!$Db->execute("REPLACE INTO `$t` (`wkey`, `asked`) VALUES ('$hash', $now)"))
+				throw new \Exception('The window was not stored');
+
+			# old windows are removed now and then
+			if (1 === mt_rand(1, 100))
+				$Db->execute("DELETE FROM `$t` WHERE `asked`<".($now - 3600000));
+		}
+		catch (\Throwable $e) {
+			$usable = false;
+			error_log('Payneteasy: the status window is not available, the request is not limited ('.get_class($e).')');
+		}
+		finally
+			{ self::unlock($lock); }
+
+		return true;
+	}
 
 	# The texts of the customer are fixed: nothing comes from the address, the gateway or an exception
 	public function customerText(string $code): string {
@@ -595,6 +671,7 @@ class Payneteasypayment extends PaymentModule {
 		copy(_PS_MODULE_DIR_.'payneteasypayment/views/img/status-pending.gif', _PS_IMG_DIR_."os/{$OrderState->id}.gif");
 
 		self::ensureSchema();
+		self::ensureWindowTable();
 
 		return parent::install()
 			&& $this->registerHook('paymentOptions')
@@ -783,9 +860,13 @@ class Payneteasypayment extends PaymentModule {
 
 		if (self::Cfg()->IS_FORM) {
 			$Option = new \PrestaShop\PrestaShop\Core\Payment\PaymentOption();
+			# The start token of the session (checked by the redirect controller) is in the address of the form and in
+			# its input: a theme whose checkout does not print the inputs of the option still sends it
+			$token = $this->startToken();
 			$Option->setModuleName($this->name)
 				->setCallToActionText($this->l('Bank card payment (Payneteasy)'))
-				->setAction($this->context->link->getModuleLink($this->name, 'redirect', [], true));
+				->setAction($this->context->link->getModuleLink($this->name, 'redirect', [ 'token' => $token ], true))
+				->setInputs([ [ 'type' => 'hidden', 'name' => 'token', 'value' => $token ] ]);
 			return [$Option];
 		}
 		else {
@@ -808,9 +889,47 @@ class Payneteasypayment extends PaymentModule {
 			'printed_name_value'    => $name,
 			'cvv_image'             => Media::getMediaPath(_PS_MODULE_DIR_."{$this->name}/views/img/cvv-image.png")]);
 
-		$this->context->smarty->assign([ 'action' => $this->context->link->getModuleLink($this->name, 'redirect', [ 'option' => 'embedded' ], true) ]);
+		# the start token of the session (checked by the redirect controller) is in the address of the form and in its field
+		$token = $this->startToken();
+		$this->context->smarty->assign([ 'action' => $this->context->link->getModuleLink($this->name, 'redirect', [ 'option' => 'embedded', 'token' => $token ], true), 'pne_token' => $token ]);
 
-		return $this->context->smarty->fetch('module:payneteasypayment/views/templates/front/paymentOptionEmbeddedForm.tpl');
+		$html = (string)$this->context->smarty->fetch('module:payneteasypayment/views/templates/front/paymentOptionEmbeddedForm.tpl');
+
+		# A theme may override the template with a copy of an earlier version, which has no token field: the field is
+		# added to its form; an override without a form is replaced by the template of the module
+		if (false === strpos($html, 'name="token"')) {
+			$html = (string)preg_replace('/<form\b[^>]*>/i', '$0<input type="hidden" name="token" value="'.htmlspecialchars($token, ENT_QUOTES, 'UTF-8').'">', $html, 1, $added);
+
+			if (!$added)
+				$html = (string)$this->context->smarty->fetch($this->local_path.'views/templates/front/paymentOptionEmbeddedForm.tpl');
+		}
+
+		return $html;
+	}
+
+	# The token of the payment start: random, kept in the cookie of the shop while it exists, created when the payment
+	# options are drawn. A visitor gets it before a customer record exists (checkout modules that draw the payment
+	# options before the guest is created). Never logged.
+	public function startToken(): string {
+		$Cookie = $this->context->cookie;
+		$token = isset($Cookie->pne_start_token) ? (string)$Cookie->pne_start_token : '';
+
+		if (!preg_match('/^[0-9a-f]{64}$/', $token)) {
+			$token = bin2hex(random_bytes(32));
+			$Cookie->pne_start_token = $token;
+			# the cookie is sent with this answer (the page is not output yet)
+			$Cookie->write();
+		}
+
+		return $token;
+	}
+
+	# The start token given by a request matches the one of the cookie
+	public function isStartToken(string $given): bool {
+		$Cookie = $this->context->cookie;
+		$token = isset($Cookie->pne_start_token) ? (string)$Cookie->pne_start_token : '';
+
+		return preg_match('/^[0-9a-f]{64}$/', $token) && hash_equals($token, $given);
 	}
 
 	private function getEmbeddedPaymentOption(): PaymentOption {

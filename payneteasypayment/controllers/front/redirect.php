@@ -46,6 +46,23 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 				|| !$Cart->id_address_delivery || !Validate::isLoadedObject(new Customer((int)$Cart->id_customer)))
 			$this->go('index.php?controller=order&step=1');
 
+		# The payment form of the checkout sends the start token of the session (in its field and in its address): a page
+		# of another site can not start a payment (no order is created from the cart, no sale is made without it). The
+		# cart is the cart of the customer of the session (a guest has an own customer record when the form is sent).
+		$token = $_POST['token'] ?? ($_GET['token'] ?? '');
+
+		if (!is_string($token) || '' === $token || !$this->module->isStartToken($token)) {
+			# a theme whose checkout does not print the inputs of the payment option sends no token
+			error_log('Payneteasy: the payment start was refused, the form token is '.(is_string($token) && '' !== $token ? 'wrong' : 'missing')
+				.' (in form mode the checkout template of the theme has to print the inputs of the payment option)');
+			$this->go($this->errorLink('not_accepted'));
+		}
+
+		if ((int)$this->context->customer->id !== (int)$Cart->id_customer) {
+			error_log('Payneteasy: the payment start was refused, the cart does not belong to the customer of the session');
+			$this->go($this->errorLink('not_accepted'));
+		}
+
 		# the module pays only a cart it is offered for: a currency enabled for the module, a country and a customer
 		# group allowed by its restrictions (the payment step of the shop shows it under the same conditions)
 		if (!Payneteasypayment::isSupported() || !$this->module->isAvailableFor($Cart))
