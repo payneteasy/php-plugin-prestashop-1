@@ -5,6 +5,7 @@
  *}
 <form action="{$action}" method="post" id="payment-form" class="form-horizontal">
   <input type="hidden" name="option" value="embedded">
+  <input type="hidden" name="token" value="{$pne_token|escape:'html':'UTF-8'}">
   <p>{l s='Credit Card Payment' mod='payneteasypayment'}</p>
 
   <div class="form-group row">
