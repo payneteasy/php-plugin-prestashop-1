@@ -80,7 +80,7 @@ class PayneteasypaymentConfirmationModuleFrontController extends ModuleFrontCont
 
 		try {
 			# the order is read again: a parallel response may have changed it while this one waited for the lock
-			$Order = new Order((int)$Order->id);
+			$Order = Payneteasypayment::freshOrder((int)$Order->id);
 			$notified = $isCallback && $signed ? (string)$this->scalar('orderid') : null;
 			[ $state, $status, $html, $failed ] = $this->module->settle($Order, $notified);
 

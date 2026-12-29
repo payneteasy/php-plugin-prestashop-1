@@ -134,7 +134,7 @@ class PayneteasypaymentRedirectModuleFrontController extends ModuleFrontControll
 		$Module = $this->module;
 		$direct = null !== $card;
 
-		$Order = new Order($order_id);
+		$Order = Payneteasypayment::freshOrder($order_id);
 
 		if (!Validate::isLoadedObject($Order) || (int)$Order->id_customer !== (int)$Cart->id_customer || $Order->module !== $Module->name)
 			return $this->errorLink('error');
