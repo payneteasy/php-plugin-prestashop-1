@@ -29,7 +29,7 @@ class Payneteasypayment extends PaymentModule {
 	public function __construct() {
 		$this->name = 'payneteasypayment';
 		$this->tab = 'payments_gateways';
-		$this->version = '1.5.8';
+		$this->version = '1.5.9';
 		$this->author = 'Payneteasy';
 		$this->module_key = '';
 		$this->ps_versions_compliancy = [ 'min' => '1.7.0.0', 'max' => '9.0.2' ];
@@ -101,7 +101,7 @@ class Payneteasypayment extends PaymentModule {
 		try {
 			$fields = [];
 
-			foreach ($Db->executeS("SHOW COLUMNS FROM `$t`") ?: [] as $row)
+			foreach ($Db->executeS("SHOW COLUMNS FROM `$t`", true, false) ?: [] as $row)
 				$fields[$row['Field']] = strtolower((string)$row['Type']);
 		}
 		catch (\Throwable $e)
@@ -136,7 +136,7 @@ class Payneteasypayment extends PaymentModule {
 		# the result is what the table looks like now
 		$now = [];
 
-		foreach ($Db->executeS("SHOW COLUMNS FROM `$t`") ?: [] as $row)
+		foreach ($Db->executeS("SHOW COLUMNS FROM `$t`", true, false) ?: [] as $row)
 			$now[$row['Field']] = strtolower((string)$row['Type']);
 
 		return $ready = isset($now['id'], $now['amount'], $now['currency'], $now['created']) && strpos($now['paynet_order_id'] ?? '', 'bigint') === 0;
@@ -162,7 +162,7 @@ class Payneteasypayment extends PaymentModule {
 	public static function hasMarker(int $order_id): bool {
 		self::ensureSchema();
 
-		return (bool)Db::getInstance()->getValue('SELECT COUNT(*) FROM `'.self::attemptsTable().'` WHERE `merchant_order_id`='.(int)$order_id.' AND `paynet_order_id`=0');
+		return (bool)Db::getInstance()->getValue('SELECT COUNT(*) FROM `'.self::attemptsTable().'` WHERE `merchant_order_id`='.(int)$order_id.' AND `paynet_order_id`=0', false);
 	}
 
 	# Gateway ids of the attempts of the order, newest first (marks are not included)
@@ -170,7 +170,7 @@ class Payneteasypayment extends PaymentModule {
 		self::ensureSchema();
 
 		return array_map(function($r) { return (string)$r['paynet_order_id']; },
-			Db::getInstance()->executeS('SELECT `paynet_order_id` FROM `'.self::attemptsTable().'` WHERE `merchant_order_id`='.(int)$order_id.' AND `paynet_order_id`>0 ORDER BY `id` DESC LIMIT 5') ?: []);
+			Db::getInstance()->executeS('SELECT `paynet_order_id` FROM `'.self::attemptsTable().'` WHERE `merchant_order_id`='.(int)$order_id.' AND `paynet_order_id`>0 ORDER BY `id` DESC LIMIT 5', true, false) ?: []);
 	}
 
 	# Stores an attempt. $marker: the mark written before this sale; $adopt: the id comes from a signed gateway
@@ -182,11 +182,11 @@ class Payneteasypayment extends PaymentModule {
 		$Db = Db::getInstance();
 		$t = self::attemptsTable();
 
-		if ($Db->getValue("SELECT COUNT(*) FROM `$t` WHERE `merchant_order_id`=".(int)$order_id." AND `paynet_order_id`=$paynet_id"))
+		if ($Db->getValue("SELECT COUNT(*) FROM `$t` WHERE `merchant_order_id`=".(int)$order_id." AND `paynet_order_id`=$paynet_id", false))
 			return true;
 
 		if (!$marker && $adopt)
-			$marker = (int)$Db->getValue("SELECT `id` FROM `$t` WHERE `merchant_order_id`=".(int)$order_id.' AND `paynet_order_id`=0 ORDER BY `id` DESC');
+			$marker = (int)$Db->getValue("SELECT `id` FROM `$t` WHERE `merchant_order_id`=".(int)$order_id.' AND `paynet_order_id`=0 ORDER BY `id` DESC', false);
 
 		$values = "`serial_number`='".pSQL($serial)."', `paynet_order_id`=$paynet_id, `amount`='".pSQL($amount)."', `currency`='".pSQL(strtoupper(substr($currency, 0, 3)))."'";
 
@@ -196,12 +196,20 @@ class Payneteasypayment extends PaymentModule {
 		return (bool)$Db->execute("INSERT INTO `$t` SET $values, `merchant_order_id`=".(int)$order_id.', `created`='.time());
 	}
 
+	# The order as it is in the database now: PrestaShop keeps loaded objects for the rest of the request, so an
+	# order read before a lock would come back as it was then
+	public static function freshOrder(int $id): Order {
+		Cache::clean('objectmodel_Order_'.$id.'_*');
+
+		return new Order($id);
+	}
+
 	# One request of the order at a time (the lock belongs to the database connection)
 	public static function lock(string $name, int $wait): bool
-		{ return (string)Db::getInstance()->getValue("SELECT GET_LOCK('".pSQL(substr($name.'_'.md5(_DB_PREFIX_.(defined('_DB_NAME_') ? _DB_NAME_ : '')), 0, 60))."', ".(int)$wait.')') === '1'; }
+		{ return (string)Db::getInstance()->getValue("SELECT GET_LOCK('".pSQL(substr($name.'_'.md5(_DB_PREFIX_.(defined('_DB_NAME_') ? _DB_NAME_ : '')), 0, 60))."', ".(int)$wait.')', false) === '1'; }
 
 	public static function unlock(string $name): void
-		{ Db::getInstance()->getValue("SELECT RELEASE_LOCK('".pSQL(substr($name.'_'.md5(_DB_PREFIX_.(defined('_DB_NAME_') ? _DB_NAME_ : '')), 0, 60))."')"); }
+		{ Db::getInstance()->getValue("SELECT RELEASE_LOCK('".pSQL(substr($name.'_'.md5(_DB_PREFIX_.(defined('_DB_NAME_') ? _DB_NAME_ : '')), 0, 60))."')", false); }
 
 	# ---- the window of the status requests: the customer of an order asks the gateway about it at most once in
 	# WINDOW_MS, and the same signed notification is processed at most once in it
@@ -337,7 +345,7 @@ class Payneteasypayment extends PaymentModule {
 			}
 
 			# the same note is not written twice
-			if (Db::getInstance()->getValue('SELECT 1 FROM `'._DB_PREFIX_.'message` WHERE `id_order`='.(int)$Order->id." AND `private`=1 AND `message`='".pSQL($text)."'"))
+			if (Db::getInstance()->getValue('SELECT 1 FROM `'._DB_PREFIX_.'message` WHERE `id_order`='.(int)$Order->id." AND `private`=1 AND `message`='".pSQL($text)."'", false))
 				return;
 
 			$Message = new Message();
@@ -372,7 +380,7 @@ class Payneteasypayment extends PaymentModule {
 			return [];
 
 		return array_map('intval', array_column(Db::getInstance()->executeS('SELECT `id_order` FROM `'._DB_PREFIX_.'orders` WHERE `id_cart`='.(int)$Order->id_cart
-			." AND `reference`='".pSQL((string)$Order->reference)."' AND `module`='".pSQL($this->name)."' AND `id_order`<>".(int)$Order->id.' ORDER BY `id_order`') ?: [], 'id_order'));
+			." AND `reference`='".pSQL((string)$Order->reference)."' AND `module`='".pSQL($this->name)."' AND `id_order`<>".(int)$Order->id.' ORDER BY `id_order`', true, false) ?: [], 'id_order'));
 	}
 
 	# All orders of the cart of the order, its own included, in the order of their ids
@@ -438,7 +446,7 @@ class Payneteasypayment extends PaymentModule {
 			}
 
 			try {
-				$Other = new Order($id);
+				$Other = self::freshOrder($id);
 
 				if (!Validate::isLoadedObject($Other))
 					continue;
@@ -564,7 +572,7 @@ class Payneteasypayment extends PaymentModule {
 	private function resolveMarker(Order $Order): void {
 		$Db = Db::getInstance();
 		$t = self::attemptsTable();
-		$mark = $Db->getRow("SELECT `id`, `created` FROM `$t` WHERE `merchant_order_id`=".(int)$Order->id.' AND `paynet_order_id`=0 ORDER BY `id` DESC');
+		$mark = $Db->getRow("SELECT `id`, `created` FROM `$t` WHERE `merchant_order_id`=".(int)$Order->id.' AND `paynet_order_id`=0 ORDER BY `id` DESC', false);
 
 		if (!$mark)
 			return;
